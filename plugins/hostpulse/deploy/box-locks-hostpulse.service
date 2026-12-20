@@ -1,0 +1,18 @@
+# User systemd unit for boxq hostpulse watch on the coordinator host.
+# 1. Copy this file to ~/.config/systemd/user/box-locks-hostpulse.service.
+# 2. Set hostpulse_data_dir in ~/.config/box-locks/queue.conf or <box>.conf.
+# 3. Run:
+#    systemctl --user daemon-reload
+#    systemctl --user enable --now box-locks-hostpulse.service
+[Unit]
+Description=Publish box-locks state to hostpulse agents
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/boxq hostpulse watch --interval 2s --refresh 30s
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

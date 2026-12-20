@@ -9,6 +9,7 @@ pub mod duration;
 pub mod errors;
 pub mod guard;
 pub mod history;
+pub mod hostpulse;
 pub mod identity;
 pub mod light;
 pub mod liveness;

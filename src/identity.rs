@@ -59,10 +59,10 @@ pub fn default_agent(
         let Some(ref comm) = parent_info.comm else {
             break;
         };
-        if comm == "claude" {
+        if comm.eq_ignore_ascii_case("claude") {
             return Ok(format!("cc-p{cur_pid}"));
         }
-        if comm == "agy" || comm == "antigravity" {
+        if comm == "agy" || comm.eq_ignore_ascii_case("antigravity") {
             return Ok(format!("agy-p{cur_pid}"));
         }
         cur_pid = parent_info.ppid;
@@ -156,6 +156,12 @@ mod tests {
         assert_eq!(default_agent(&env, 500, Some(&root)).unwrap(), "cc-52daad76");
 
         add_proc(&root, 500, "bash", 400, 7777);
+        add_proc(&root, 400, "Antigravity", 1, 7777);
+        assert_eq!(default_agent(&empty, 500, Some(&root)).unwrap(), "agy-p400");
+
+        add_proc(&root, 400, "Claude", 1, 7777);
+        assert_eq!(default_agent(&empty, 500, Some(&root)).unwrap(), "cc-p400");
+
         add_proc(&root, 400, "tmux", 1, 7777);
         assert_eq!(default_agent(&empty, 500, Some(&root)).unwrap(), "user-7777");
         assert_eq!(default_agent(&empty, 99999, Some(&root)).unwrap(), "user-unknown");

@@ -154,12 +154,29 @@ pub fn scale_cpu_quota(quota: &str, count: usize) -> String {
     quota.to_string()
 }
 
+fn threads_from_box(box_cfg: &BoxConfig, slots: Option<&[usize]>, light: bool) -> Option<usize> {
+    let total = box_cfg.threads?;
+    if light {
+        total.checked_div(box_cfg.slots).map(|n| n.max(1))
+    } else {
+        let held = slots.map_or(1, |s| s.len().max(1)).min(box_cfg.slots);
+        total
+            .saturating_mul(held)
+            .checked_div(box_cfg.slots)
+            .map(|n| n.max(1))
+    }
+}
+
 /// Return (cpus_spec, cpu_quota, thread_count) for a job on box_cfg.
 pub fn slot_resources(
     box_cfg: &BoxConfig,
     slots: Option<&[usize]>,
     light: bool,
 ) -> (Option<String>, Option<String>, Option<usize>) {
+    if box_cfg.os == "darwin" {
+        return (None, None, threads_from_box(box_cfg, slots, light));
+    }
+
     if light {
         let mut cpus_spec: Option<String> = None;
         if !box_cfg.light_cpus.is_empty() {
@@ -194,6 +211,9 @@ pub fn slot_resources(
                     threads = Some(list.len());
                 }
             }
+        }
+        if threads.is_none() {
+            threads = threads_from_box(box_cfg, None, true);
         }
         return (cpus_spec, quota, threads);
     }
@@ -236,6 +256,9 @@ pub fn slot_resources(
                 threads = Some((pct as usize / 100).max(1));
             }
         }
+    }
+    if threads.is_none() {
+        threads = threads_from_box(box_cfg, Some(slot_list), false);
     }
 
     (cpus_spec, quota, threads)
@@ -352,6 +375,8 @@ pub fn remote_command(
     };
     let cmd2 = format!("{}{cwd_prefix}{cmd}", env_prefix(env)?);
 
+    let use_linux_limits = box_cfg.os != "darwin";
+
     if box_cfg.transport == "local" {
         let base_argv = vec![
             "bash".to_string(),
@@ -363,7 +388,7 @@ pub fn remote_command(
             e_text,
             cmd2,
         ];
-        if !box_cfg.cgroup_slice.is_empty() {
+        if use_linux_limits && !box_cfg.cgroup_slice.is_empty() {
             let prefix = cgroup_shell_prefix(&box_cfg.cgroup_slice, cpus, cpu_quota);
             let inner = base_argv
                 .iter()
@@ -376,10 +401,12 @@ pub fn remote_command(
                 format!("{prefix}{inner}"),
             ]);
         }
-        if let Some(c) = cpus.filter(|s| !s.is_empty()) {
-            let mut out = vec!["taskset".to_string(), "-c".to_string(), c.to_string()];
-            out.extend(base_argv);
-            return Ok(out);
+        if use_linux_limits {
+            if let Some(c) = cpus.filter(|s| !s.is_empty()) {
+                let mut out = vec!["taskset".to_string(), "-c".to_string(), c.to_string()];
+                out.extend(base_argv);
+                return Ok(out);
+            }
         }
         return Ok(base_argv);
     }
@@ -390,13 +417,17 @@ pub fn remote_command(
             shlex_quote(WRAPPER_TEXT),
             shlex_quote(&cmd2)
         );
-        let remote = if !box_cfg.cgroup_slice.is_empty() {
+        let remote = if use_linux_limits && !box_cfg.cgroup_slice.is_empty() {
             format!(
                 "{}{inner}",
                 cgroup_shell_prefix(&box_cfg.cgroup_slice, cpus, cpu_quota)
             )
-        } else if let Some(c) = cpus.filter(|s| !s.is_empty()) {
-            format!("taskset -c {} {inner}", shlex_quote(c))
+        } else if use_linux_limits {
+            if let Some(c) = cpus.filter(|s| !s.is_empty()) {
+                format!("taskset -c {} {inner}", shlex_quote(c))
+            } else {
+                inner
+            }
         } else {
             inner
         };
@@ -487,5 +518,81 @@ mod tests {
         assert!(remote_cmd.contains("cd --"));
         assert!(remote_cmd.contains("/home/alice/work dir"));
         assert!(remote_cmd.contains("BOX_THREADS=8"));
+    }
+
+    #[test]
+    fn test_darwin_slot_resources_and_no_linux_wrappers() {
+        let mut box_cfg = BoxConfig::default_for("macos-host");
+        box_cfg.os = "darwin".to_string();
+        box_cfg.transport = "local".to_string();
+        box_cfg.slots = 2;
+        box_cfg.threads = Some(10);
+        box_cfg.preserve_cwd = true;
+        // Even if Linux-only fields are populated, darwin must ignore them.
+        box_cfg.cgroup_slice = "box-local.slice".to_string();
+        box_cfg.slot_cpus = vec!["0-3".to_string(), "4-7".to_string()];
+        box_cfg.slot_cpu_quota = "400%".to_string();
+
+        let (cpus_s, quota_s, threads_s) = slot_resources(&box_cfg, Some(&[1]), false);
+        assert_eq!(cpus_s, None);
+        assert_eq!(quota_s, None);
+        assert_eq!(threads_s, Some(5));
+
+        let (cpus_x, quota_x, threads_x) = slot_resources(&box_cfg, Some(&[1, 2]), false);
+        assert_eq!(cpus_x, None);
+        assert_eq!(quota_x, None);
+        assert_eq!(threads_x, Some(10));
+
+        let (cpus_l, quota_l, threads_l) = slot_resources(&box_cfg, None, true);
+        assert_eq!(cpus_l, None);
+        assert_eq!(quota_l, None);
+        assert_eq!(threads_l, Some(5));
+
+        let env = job_env(
+            "macos-host",
+            "q1",
+            60,
+            660,
+            Some("1"),
+            cpus_s.as_deref(),
+            threads_s,
+        );
+        let argv = remote_command(
+            &box_cfg,
+            "pwd",
+            &env,
+            660.0,
+            60.0,
+            30.0,
+            Some("/Users/alice/work dir"),
+            Some("0-3"),
+            Some("400%"),
+        )
+        .unwrap();
+        assert_eq!(argv[0], "bash");
+        let joined = argv.join(" ");
+        assert!(!joined.contains("systemd-run"));
+        assert!(!joined.contains("taskset"));
+        assert!(joined.contains("BOX_SLOTS=1"));
+        assert!(joined.contains("BOX_THREADS=5"));
+        assert!(joined.contains("/Users/alice/work dir"));
+
+        box_cfg.transport = "ssh".to_string();
+        let ssh_argv = remote_command(
+            &box_cfg,
+            "pwd",
+            &env,
+            660.0,
+            60.0,
+            30.0,
+            None,
+            Some("0-3"),
+            Some("400%"),
+        )
+        .unwrap();
+        assert_eq!(ssh_argv[0], "ssh");
+        let remote_cmd = ssh_argv.last().unwrap();
+        assert!(!remote_cmd.contains("systemd-run"));
+        assert!(!remote_cmd.contains("taskset"));
     }
 }

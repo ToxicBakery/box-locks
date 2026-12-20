@@ -1,0 +1,134 @@
+/* Scoped styles for the box-locks hostpulse-watcher plugin. */
+
+.bl-root {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.bl-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  min-width: 0;
+}
+
+.bl-counts {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.bl-notice {
+  font-size: 11px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--grid);
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.bl-notice-good {
+  background: color-mix(in srgb, var(--good) 14%, transparent);
+  color: var(--good);
+}
+
+.bl-notice-warning {
+  background: color-mix(in srgb, var(--warning) 18%, transparent);
+  color: var(--warning);
+}
+
+.bl-notice-critical {
+  background: color-mix(in srgb, var(--critical) 15%, transparent);
+  color: var(--critical);
+}
+
+.bl-slot-bar {
+  display: grid;
+  gap: 3px;
+  height: 8px;
+}
+
+.bl-seg {
+  display: block;
+  height: 100%;
+  border-radius: 3px;
+  background: var(--track);
+  transition: opacity 120ms ease;
+}
+
+.bl-seg:hover {
+  opacity: 0.82;
+}
+
+.bl-seg-shared {
+  background: var(--series-1);
+}
+
+.bl-seg-exclusive {
+  background: var(--warning);
+}
+
+.bl-seg-overrun {
+  background: var(--critical);
+}
+
+.bl-jobs,
+.bl-queue-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.bl-job-row,
+.bl-queue-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  min-width: 0;
+}
+
+.bl-job-text,
+.bl-queue-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.bl-job-end,
+.bl-queue-eta {
+  margin-left: auto;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.bl-overrun-text {
+  color: var(--critical);
+  font-weight: 500;
+}
+
+.bl-idle {
+  font-size: 12px;
+}
+
+.bl-queue-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border);
+}
+
+.bl-queue-title {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.bl-stale {
+  font-size: 11px;
+  color: var(--warning);
+}

@@ -18,6 +18,7 @@ const MULTICALL_NAMES: &[&str] = &[
     "box-guard-agy",
     "box-guard-agy.sh",
     "box-install",
+    "box-hostpulse",
 ];
 
 fn main() {

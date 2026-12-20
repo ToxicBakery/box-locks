@@ -5,7 +5,7 @@ use std::path::Path;
 
 use serde_json::{Map, Value};
 
-use crate::cleanup::{box_dir, cleanup, collect_running, slot_numbers};
+use crate::cleanup::{box_dir, cleanup, collect_running, filter_live_state, slot_numbers};
 use crate::clock::{hhmm, iso, real_now, Clock};
 use crate::config::{self, BoxConfig, QueueConfig};
 use crate::duration::format_duration;
@@ -89,6 +89,53 @@ fn overrun_text(job: &RunningJob, now: f64) -> String {
     }
 }
 
+struct BoxRuntime {
+    slots: BTreeMap<String, Vec<SlotView>>,
+    light: BTreeMap<String, usize>,
+    copies: BTreeMap<String, usize>,
+}
+
+fn read_box_runtime(
+    boxes: &BTreeMap<String, BoxConfig>,
+    state_dir: &Path,
+    qconf: &QueueConfig,
+) -> BoxRuntime {
+    let mut slots: BTreeMap<String, Vec<SlotView>> = BTreeMap::new();
+    let mut light: BTreeMap<String, usize> = BTreeMap::new();
+    let mut copies: BTreeMap<String, usize> = BTreeMap::new();
+
+    for (box_name, cfg) in boxes {
+        let bdir = box_dir(state_dir, box_name);
+        let mut box_slots = Vec::new();
+        for num in slot_numbers(&bdir, cfg.slots) {
+            let busy = slot_busy(&bdir, num);
+            let info = if busy {
+                read_slot_info(&bdir, num)
+            } else {
+                BTreeMap::new()
+            };
+            box_slots.push(SlotView { n: num, busy, info });
+        }
+        slots.insert(box_name.clone(), box_slots);
+
+        let light_cnt = (1..=cfg.light_max)
+            .filter(|idx| lock_busy(&bdir.join(format!("light.lock.{idx}"))))
+            .count();
+        light.insert(box_name.clone(), light_cnt);
+
+        let copy_cnt = (1..=qconf.copy_max)
+            .filter(|idx| lock_busy(&bdir.join(format!("copy.lock.{idx}"))))
+            .count();
+        copies.insert(box_name.clone(), copy_cnt);
+    }
+
+    BoxRuntime {
+        slots,
+        light,
+        copies,
+    }
+}
+
 /// Take a consistent queue snapshot under the exclusive queue lock.
 pub fn take_snapshot(conf_dir: &Path, state_dir: &Path, clock: &Clock) -> Result<Snapshot, String> {
     let store = QueueStore::new(state_dir);
@@ -114,34 +161,7 @@ pub fn take_snapshot(conf_dir: &Path, state_dir: &Path, clock: &Clock) -> Result
 
     locked.save(&state)?;
 
-    let mut slots: BTreeMap<String, Vec<SlotView>> = BTreeMap::new();
-    let mut light: BTreeMap<String, usize> = BTreeMap::new();
-    let mut copies: BTreeMap<String, usize> = BTreeMap::new();
-
-    for (box_name, cfg) in &boxes {
-        let bdir = box_dir(state_dir, box_name);
-        let mut box_slots = Vec::new();
-        for num in slot_numbers(&bdir, cfg.slots) {
-            let busy = slot_busy(&bdir, num);
-            let info = if busy {
-                read_slot_info(&bdir, num)
-            } else {
-                BTreeMap::new()
-            };
-            box_slots.push(SlotView { n: num, busy, info });
-        }
-        slots.insert(box_name.clone(), box_slots);
-
-        let light_cnt = (1..=cfg.light_max)
-            .filter(|idx| lock_busy(&bdir.join(format!("light.lock.{idx}"))))
-            .count();
-        light.insert(box_name.clone(), light_cnt);
-
-        let copy_cnt = (1..=qconf.copy_max)
-            .filter(|idx| lock_busy(&bdir.join(format!("copy.lock.{idx}"))))
-            .count();
-        copies.insert(box_name.clone(), copy_cnt);
-    }
+    let runtime = read_box_runtime(&boxes, state_dir, &qconf);
 
     Ok(Snapshot {
         now,
@@ -150,9 +170,43 @@ pub fn take_snapshot(conf_dir: &Path, state_dir: &Path, clock: &Clock) -> Result
         state,
         running,
         plan,
-        slots,
-        light,
-        copies,
+        slots: runtime.slots,
+        light: runtime.light,
+        copies: runtime.copies,
+    })
+}
+
+/// Take a read-only queue snapshot under a shared lock without state writes.
+pub fn take_readonly_snapshot(
+    conf_dir: &Path,
+    state_dir: &Path,
+    clock: &Clock,
+) -> Result<Snapshot, String> {
+    let store = QueueStore::new(state_dir);
+    let mut locked = store.lock_shared()?;
+
+    let now = clock.now();
+    let rnow = real_now();
+    let boxes = config::load_boxes(conf_dir);
+    let qconf = config::load_queue_config(conf_dir);
+    let mut state = locked.load();
+
+    filter_live_state(&mut state, &boxes, state_dir, rnow, &qconf, None);
+    let running = collect_running(&state, &boxes, state_dir, now, &qconf);
+    let waiting = state.waiting();
+    let plan = schedule::full_plan(now, &boxes, &running, &waiting, &qconf);
+    let runtime = read_box_runtime(&boxes, state_dir, &qconf);
+
+    Ok(Snapshot {
+        now,
+        boxes,
+        qconf,
+        state,
+        running,
+        plan,
+        slots: runtime.slots,
+        light: runtime.light,
+        copies: runtime.copies,
     })
 }
 
@@ -398,7 +452,7 @@ fn format_box_header(box_cfg: &BoxConfig, now: f64) -> String {
     parts.join(" ")
 }
 
-fn format_slot_range(nums: &[usize]) -> String {
+pub(crate) fn format_slot_range(nums: &[usize]) -> String {
     let mut ordered = nums.to_vec();
     ordered.sort_unstable();
     if ordered.len() == 1 {
@@ -436,9 +490,9 @@ fn merge_infos(views: &[&SlotView]) -> BTreeMap<String, String> {
     merged
 }
 
-type SlotRow<'a> = (Vec<usize>, Option<&'a RunningJob>, BTreeMap<String, String>, bool);
+pub(crate) type SlotRow<'a> = (Vec<usize>, Option<&'a RunningJob>, BTreeMap<String, String>, bool);
 
-fn match_box_slots<'a>(
+pub(crate) fn match_box_slots<'a>(
     slot_views: &'a [SlotView],
     box_jobs: &'a [&'a RunningJob],
 ) -> Vec<SlotRow<'a>> {

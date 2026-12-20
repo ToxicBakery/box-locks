@@ -151,6 +151,49 @@ fn remove_free_slot_infos(bdir: &Path) {
     }
 }
 
+/// Remove dead requests from state in memory without disk writes.
+pub fn filter_live_state(
+    state: &mut QueueState,
+    boxes: &BTreeMap<String, BoxConfig>,
+    state_dir: &Path,
+    real_now: f64,
+    qconf: &QueueConfig,
+    proc_override: Option<&Path>,
+) {
+    let mut kept_requests: Vec<Request> = Vec::new();
+    let mut busy_ids_cache: HashMap<String, BTreeSet<String>> = HashMap::new();
+
+    for req in state.requests.drain(..) {
+        if req.state == "waiting" {
+            if !pid_alive(req.pid, Some(req.pid_start), proc_override) {
+                continue;
+            }
+            let hb_age = real_now - req.heartbeat;
+            let stopped = matches!(pid_state(req.pid, proc_override), Some('T' | 't'));
+            if hb_age > HARD_HEARTBEAT_S
+                || (hb_age > (qconf.heartbeat_timeout as f64) && stopped)
+            {
+                continue;
+            }
+            kept_requests.push(req);
+        } else if req.state == "running" {
+            if let Some(ref bname) = req.box_name {
+                let ids = busy_ids_cache.entry(bname.clone()).or_insert_with(|| {
+                    let slots = boxes.get(bname).map(|b| b.slots).unwrap_or(0);
+                    busy_slot_ids(&box_dir(state_dir, bname), slots)
+                });
+                if ids.contains(&req.id) {
+                    kept_requests.push(req);
+                }
+            }
+        } else {
+            kept_requests.push(req);
+        }
+    }
+
+    state.requests = kept_requests;
+}
+
 /// Remove dead requests, stale slot info files, and old tombstones.
 pub fn cleanup(
     state: &mut QueueState,

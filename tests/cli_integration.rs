@@ -636,3 +636,158 @@ fn test_concurrent_shared_and_exclusive_native() {
     let hist = boxq::history::History::new(&state).entries();
     assert_eq!(hist.len(), 6);
 }
+
+#[test]
+fn test_macos_central_host_end_to_end() {
+    let tmp = TestDir::new("macos-central");
+    let conf = tmp.path.join("conf");
+    let state = tmp.path.join("state");
+    let work = tmp.path.join("work sub");
+    fs::create_dir_all(&conf).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&work).unwrap();
+
+    fs::write(
+        conf.join("macos-host.conf"),
+        "transport=local\n\
+         hosts=macos-host localhost 127.0.0.1\n\
+         class=macos-host\n\
+         os=darwin\n\
+         mode=shared\n\
+         slots=2\n\
+         threads=10\n\
+         light_max=4\n\
+         light_rate=10/10m\n\
+         preserve_cwd=true\n",
+    )
+    .unwrap();
+    fs::write(
+        conf.join("worker-01.conf"),
+        "ssh=worker-01\nhosts=worker-01\nclass=worker\nos=linux\nslots=2\nmode=shared\n",
+    )
+    .unwrap();
+    fs::write(
+        conf.join("queue.conf"),
+        "local_guard=enforce\nlocal_box=macos-host\n",
+    )
+    .unwrap();
+
+    let bin = bin_path();
+    let cdir = conf.to_string_lossy().to_string();
+    let sdir = state.to_string_lossy().to_string();
+    let work_s = work.to_string_lossy().to_string();
+    let work_canon = fs::canonicalize(&work).unwrap().to_string_lossy().to_string();
+    let envs = [
+        ("BOX_CONF_DIR", cdir.as_str()),
+        ("BOX_STATE_DIR", sdir.as_str()),
+        ("BOX_AGENT", "mac-tester"),
+    ];
+
+    // box-config check --no-ssh passes for a local macOS central host without ssh=.
+    let cfg_ok = run_bin(&bin, &["box-config", "check", "--no-ssh"], &envs, None);
+    assert_eq!(
+        cfg_ok.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&cfg_ok.stdout),
+        String::from_utf8_lossy(&cfg_ok.stderr)
+    );
+
+    // Shared job gets slot 1, 5 threads (10 / 2), and preserves requested cwd.
+    let shared = run_bin(
+        &bin,
+        &[
+            "box-run",
+            "macos-host",
+            "--est",
+            "1m",
+            "-C",
+            &work_s,
+            "-q",
+            "--",
+            "printf '%s|%s|%s\\n' \"$BOX_SLOTS\" \"$BOX_THREADS\" \"$(pwd -P)\"",
+        ],
+        &envs,
+        None,
+    );
+    assert_eq!(
+        shared.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&shared.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&shared.stdout).trim(),
+        format!("1|5|{work_canon}")
+    );
+
+    // Exclusive job gets slots 1,2 and all 10 threads.
+    let excl = run_bin(
+        &bin,
+        &[
+            "box-run",
+            "macos-host",
+            "--exclusive",
+            "--est",
+            "1m",
+            "-q",
+            "--",
+            "printf '%s|%s\\n' \"$BOX_SLOTS\" \"$BOX_THREADS\"",
+        ],
+        &envs,
+        None,
+    );
+    assert_eq!(
+        excl.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&excl.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&excl.stdout).trim(), "1,2|10");
+
+    // Light job gets BOX_SLOTS=light and 5 threads.
+    let light_out = run_bin(
+        &bin,
+        &[
+            "box-run",
+            "macos-host",
+            "--light",
+            "--",
+            "printf '%s|%s\\n' \"$BOX_SLOTS\" \"$BOX_THREADS\"",
+        ],
+        &envs,
+        None,
+    );
+    assert_eq!(
+        light_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&light_out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&light_out.stdout).trim(), "light|5");
+
+    // Guard allows caffeinate/gtimeout around box-run and blocks macOS wrapper bypasses.
+    for (cmd_str, want_rc) in [
+        ("caffeinate -i box-run macos-host --light -- ls", 0),
+        ("gtimeout 30 box-run macos-host --light -- ls", 0),
+        ("caffeinate -i ls", 2),
+        ("arch -arm64 ssh worker-01 ls", 2),
+        ("taskpolicy -b ssh worker-01 ls", 2),
+        ("gtimeout 10 ssh worker-01 ls", 2),
+    ] {
+        let payload = serde_json::json!({"tool_input": {"command": cmd_str}}).to_string();
+        let g = run_bin(&bin, &["guard"], &envs, Some(&payload));
+        assert_eq!(g.status.code(), Some(want_rc), "guard case: {cmd_str}");
+    }
+
+    // Linux-only cgroup keys on an os=darwin box fail box-config check.
+    fs::write(
+        conf.join("bad-mac.conf"),
+        "transport=local\nos=darwin\nmode=shared\nslots=2\ncgroup_slice=box-local.slice\n",
+    )
+    .unwrap();
+    let cfg_bad = run_bin(&bin, &["box-config", "check", "--no-ssh"], &envs, None);
+    assert_eq!(cfg_bad.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&cfg_bad.stdout)
+        .contains("bad-mac: cgroup_slice is not supported when os=darwin"));
+}

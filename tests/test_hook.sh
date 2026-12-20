@@ -216,13 +216,29 @@ t 0 "ssh $H ls"
 t_msg 2 "box-mode $H off" "box-mode is for the owner and the lead only"
 
 # Run-time check: average over 20 calls for a typical command.
+now_ns() {
+    local ts
+    ts="$(date +%s%N 2>/dev/null || true)"
+    case "$ts" in
+        *[!0-9]*|"")
+            python3 -c 'import time; print(time.monotonic_ns())'
+            ;;
+        *)
+            printf '%s\n' "$ts"
+            ;;
+    esac
+}
 active_conf="$base_conf"
 bench_payload="$(printf '{"tool_input":{"command":%s}}' "$(printf '%s' 'cargo test -p myapp' | jq -Rs .)")"
-t_start="$(date +%s%N)"
+t_start="$(now_ns)"
 for ((i = 0; i < 20; i++)); do
-    BOX_CONF_DIR="$active_conf" bash "$hook" <<< "$bench_payload" >/dev/null 2>&1
+    if [ -n "${BOX_TEST_BIN:-}" ]; then
+        BOX_CONF_DIR="$active_conf" "$BOX_TEST_BIN" guard <<< "$bench_payload" >/dev/null 2>&1
+    else
+        BOX_CONF_DIR="$active_conf" bash "$hook" <<< "$bench_payload" >/dev/null 2>&1
+    fi
 done
-t_end="$(date +%s%N)"
+t_end="$(now_ns)"
 avg_ms=$(( (t_end - t_start) / 20 / 1000000 ))
 limit_ms=50
 if [ "$avg_ms" -lt "$limit_ms" ]; then

@@ -55,14 +55,18 @@ For class targets (`@worker`), `box-run` supports `--push LOCAL:REMOTE` before t
 
 ### Local Host Isolation
 
-A box config can define `cgroup_slice`, `slot_cpus`, `slot_cpu_quota`, `light_cpus`, `light_cpu_quota`, and `preserve_cwd=true`.
-On Linux boxes with these keys, `box-run` wraps jobs in `systemd-run --user --scope` and `taskset -c`.
+On a Linux central host, a box config can define `cgroup_slice`, `slot_cpus`, `slot_cpu_quota`, `light_cpus`, `light_cpu_quota`, and `preserve_cwd=true`.
+`box-run` wraps Linux jobs in `systemd-run --user --scope` and `taskset -c`.
 It also exports `BOX_SLOTS`, `BOX_CPUS`, and `BOX_THREADS`, and keeps the caller folder.
+
+On a macOS central host (`os=darwin`), use `transport=local`, `preserve_cwd=true`, `slots`, and `threads` (see `config/examples/macos-host.conf`).
+Linux cgroup and CPU set keys are not supported when `os=darwin`, and `box-config check` reports them as errors.
+When `threads` is set on a macOS box, `box-run` calculates the thread share for each job and exports `BOX_SLOTS` and `BOX_THREADS`.
 
 ### PreToolUse Command Guard
 
 `box-guard` (Claude Code) and `box-guard-agy` (Antigravity CLI) parse shell commands with a quote-aware parser.
-The guard checks heredocs, `$()` substitutions, backticks, `bash -c`, and wrapper tools (`env`, `timeout`, `nice`, `taskset`, `sudo`).
+The guard checks heredocs, `$()` substitutions, backticks, `bash -c`, and wrapper tools (`env`, `timeout`, `gtimeout`, `caffeinate`, `arch`, `taskpolicy`, `nice`, `taskset`, `sudo`).
 
 - Blocks direct `ssh`, `scp`, `rsync`, `sftp`, and `sshfs` calls to configured boxes.
 - Blocks owner actions (`box-mode`, `box-queue bump|move|retarget`, `box-queue set --limit-free`, `box-config check`, and any extra commands in `owner_commands`) without `BOX_LEAD_ADMIN=1`.
@@ -87,6 +91,7 @@ All commands dispatch from the single `boxq` binary via symlinks or `boxq <comma
 | `box-queue` | View queue, test `--what-if`, inspect `--history`, or run `cancel`, `bump`, `move`, `retarget`, `set` |
 | `box-config` | Validate box configs, SSH access, and agy guard hooks (`check [--no-ssh]`, `show`) |
 | `box-guard` / `box-guard-agy` | Run PreToolUse command policy checks for Claude Code or Antigravity |
+| `boxq hostpulse` | Publish per-box `box-locks.json` state for `hostpulse-agent` (`dump`, `push`, `watch`) |
 | `boxq install` | Run safety checks, back up current files, install `boxq` and symlinks, or `--restore` a backup |
 
 ### Exit Codes
@@ -118,17 +123,18 @@ Build release binaries into `dist/`:
 # Build native targets for this host OS.
 ./scripts/build-release.sh
 
-# Build Linux x86_64 and aarch64 targets on a Linux host.
-./scripts/build-release.sh --linux
+# Build Linux x86_64 and aarch64 targets (locally on Linux, or via a remote Linux box on macOS).
+./scripts/build-release.sh --linux --linux-box worker-01
 
-# Build macOS arm64 and x86_64 targets (locally on macOS, or via a remote macOS box).
+# Build macOS arm64 and x86_64 targets (locally on macOS, or via a remote macOS box on Linux).
 ./scripts/build-release.sh --macos --macos-box macos-01
 
-# Build all four Linux and macOS targets from a Linux host.
+# Build all four Linux and macOS targets from Linux or macOS.
 ./scripts/build-release.sh --all --macos-box macos-01
+./scripts/build-release.sh --all --linux-box worker-01
 ```
 
-Check and install `boxq` when no job is active:
+Check and install `boxq` when no job is active (use `boxq-darwin-arm64` or `boxq-darwin-x86_64` on macOS):
 
 ```bash
 # Preview safety checks, backup list, and links without changes.
@@ -163,6 +169,7 @@ BOX_TEST_BIN="$PWD/target/release/boxq" bash tests/run_gate.sh
 
 - `docs/queue-design.md`: Full queue architecture, scheduler math, worked examples, and JSON schema.
 - `docs/queue-impl.md`: Implementation decisions, clock rules, agent identity, drain mode, and local host cgroup caps.
+- `plugins/hostpulse/README.md`: Setup and schema for the `hostpulse` dashboard plugin.
 
 ## License
 

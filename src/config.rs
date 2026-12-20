@@ -214,6 +214,14 @@ fn valid_slice_name(spec: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'@' | b'-'))
 }
 
+pub fn valid_abs_dir(spec: &str) -> bool {
+    !spec.is_empty()
+        && spec.starts_with('/')
+        && !spec.contains('\0')
+        && !spec.contains('\n')
+        && !spec.contains('\r')
+}
+
 /// Configuration of one compute box.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoxConfig {
@@ -246,6 +254,8 @@ pub struct BoxConfig {
     pub slot_cpu_quota: String,
     pub light_cpus: String,
     pub light_cpu_quota: String,
+    pub hostpulse_data_dir: String,
+    pub hostpulse_disabled: bool,
     pub path: Option<PathBuf>,
     pub problems: Vec<String>,
     pub extra: BTreeMap<String, String>,
@@ -284,6 +294,8 @@ impl BoxConfig {
             slot_cpu_quota: String::new(),
             light_cpus: String::new(),
             light_cpu_quota: String::new(),
+            hostpulse_data_dir: String::new(),
+            hostpulse_disabled: false,
             path: None,
             problems: Vec::new(),
             extra: BTreeMap::new(),
@@ -324,6 +336,20 @@ impl BoxConfig {
         self.max_exclusive_per_agent
             .unwrap_or(qconf.max_exclusive_per_agent)
     }
+
+    /// Return the target hostpulse data folder for this box, or None when disabled.
+    pub fn effective_hostpulse_data_dir<'a>(&'a self, qconf: &'a QueueConfig) -> Option<&'a str> {
+        if self.hostpulse_disabled {
+            return None;
+        }
+        if !self.hostpulse_data_dir.is_empty() {
+            return Some(&self.hostpulse_data_dir);
+        }
+        if !qconf.hostpulse_data_dir.is_empty() {
+            return Some(&qconf.hostpulse_data_dir);
+        }
+        None
+    }
 }
 
 /// Global queue configuration from queue.conf.
@@ -353,6 +379,7 @@ pub struct QueueConfig {
     pub copy_timeout: i64,
     pub copy_max: usize,
     pub tombstone_keep: i64,
+    pub hostpulse_data_dir: String,
     pub extra: BTreeMap<String, String>,
 }
 
@@ -383,6 +410,7 @@ impl Default for QueueConfig {
             copy_timeout: 1800,
             copy_max: 2,
             tombstone_keep: 3600,
+            hostpulse_data_dir: String::new(),
             extra: BTreeMap::new(),
         }
     }
@@ -417,16 +445,18 @@ fn load_one_box(path: &Path) -> BoxConfig {
         _ => {
             if transport == "ssh" {
                 problems.push(format!("{name}: ssh key is absent"));
+                name.clone()
+            } else {
+                String::new()
             }
-            name.clone()
         }
     };
 
     let hosts = match kv.get("hosts") {
         Some(v) => split_list(v),
         None => {
-            if ssh == name {
-                vec![ssh.clone()]
+            if ssh.is_empty() || ssh == name {
+                vec![name.clone()]
             } else {
                 vec![ssh.clone(), name.clone()]
             }
@@ -619,6 +649,20 @@ fn load_one_box(path: &Path) -> BoxConfig {
         }
     }
 
+    let mut hostpulse_data_dir = String::new();
+    let mut hostpulse_disabled = false;
+    if let Some(v) = kv.get("hostpulse_data_dir").filter(|s| !s.is_empty()) {
+        let raw_hp = v.trim();
+        let low = raw_hp.to_ascii_lowercase();
+        if matches!(low.as_str(), "off" | "none") {
+            hostpulse_disabled = true;
+        } else if valid_abs_dir(raw_hp) {
+            hostpulse_data_dir = raw_hp.to_string();
+        } else {
+            problems.push(format!("{name}: bad hostpulse_data_dir value '{raw_hp}'"));
+        }
+    }
+
     const KNOWN_KEYS: &[&str] = &[
         "ssh",
         "hosts",
@@ -646,6 +690,7 @@ fn load_one_box(path: &Path) -> BoxConfig {
         "slot_cpu_quota",
         "light_cpus",
         "light_cpu_quota",
+        "hostpulse_data_dir",
     ];
 
     let mut extra = BTreeMap::new();
@@ -685,6 +730,8 @@ fn load_one_box(path: &Path) -> BoxConfig {
         slot_cpu_quota,
         light_cpus,
         light_cpu_quota,
+        hostpulse_data_dir,
+        hostpulse_disabled,
         path: Some(path.to_path_buf()),
         problems,
         extra,
@@ -837,6 +884,18 @@ pub fn load_queue_config(conf_dir: &Path) -> QueueConfig {
         }
     }
 
+    if let Some(v) = kv.get("hostpulse_data_dir").filter(|s| !s.is_empty()) {
+        let raw_hp = v.trim();
+        let low = raw_hp.to_ascii_lowercase();
+        if matches!(low.as_str(), "off" | "none") {
+            cfg.hostpulse_data_dir.clear();
+        } else if valid_abs_dir(raw_hp) {
+            cfg.hostpulse_data_dir = raw_hp.to_string();
+        } else {
+            warn_queue(&format!("bad hostpulse_data_dir value '{raw_hp}'"));
+        }
+    }
+
     const KNOWN_QKEYS: &[&str] = &[
         "grace_factor",
         "grace_min",
@@ -861,6 +920,7 @@ pub fn load_queue_config(conf_dir: &Path) -> QueueConfig {
         "copy_timeout",
         "copy_max",
         "tombstone_keep",
+        "hostpulse_data_dir",
     ];
     for (k, v) in kv {
         if !KNOWN_QKEYS.contains(&k.as_str()) {
@@ -911,6 +971,33 @@ pub fn check_boxes(boxes: &BTreeMap<String, BoxConfig>) -> Vec<String> {
                 cfg.slot_cpus.len(),
                 cfg.slots
             ));
+        }
+        if cfg.os == "darwin" {
+            if !cfg.cgroup_slice.is_empty() {
+                issues.push(format!(
+                    "{box_name}: cgroup_slice is not supported when os=darwin"
+                ));
+            }
+            if !cfg.slot_cpus.is_empty() {
+                issues.push(format!(
+                    "{box_name}: slot_cpus is not supported when os=darwin"
+                ));
+            }
+            if !cfg.slot_cpu_quota.is_empty() {
+                issues.push(format!(
+                    "{box_name}: slot_cpu_quota is not supported when os=darwin"
+                ));
+            }
+            if !cfg.light_cpus.is_empty() {
+                issues.push(format!(
+                    "{box_name}: light_cpus is not supported when os=darwin"
+                ));
+            }
+            if !cfg.light_cpu_quota.is_empty() {
+                issues.push(format!(
+                    "{box_name}: light_cpu_quota is not supported when os=darwin"
+                ));
+            }
         }
     }
     for (host, box_list) in host_names(boxes) {
@@ -1329,6 +1416,65 @@ mod tests {
         let boxes2 = load_boxes(&dir);
         assert_eq!(boxes2["worker-01"].mode, "hold");
         assert_eq!(boxes2["worker-01"].mode_note, "BIOS");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_macos_central_host_config_and_linux_key_rejection() {
+        let dir = temp_dir("macos-host");
+        fs::write(
+            dir.join("macos-host.conf"),
+            "transport=local\n\
+             hosts=localhost 127.0.0.1\n\
+             class=macos-host\n\
+             os=darwin\n\
+             mode=shared\n\
+             slots=2\n\
+             threads=10\n\
+             light_max=8\n\
+             light_rate=120/10m\n\
+             preserve_cwd=true\n",
+        )
+        .unwrap();
+
+        let boxes = load_boxes(&dir);
+        assert!(check_boxes(&boxes).is_empty(), "{:?}", check_boxes(&boxes));
+        let host = &boxes["macos-host"];
+        assert_eq!(host.os, "darwin");
+        assert_eq!(host.transport, "local");
+        assert_eq!(host.ssh, "");
+        assert_eq!(host.threads, Some(10));
+        assert!(host.preserve_cwd);
+
+        fs::write(
+            dir.join("bad-mac.conf"),
+            "transport=local\n\
+             os=darwin\n\
+             mode=shared\n\
+             slots=2\n\
+             cgroup_slice=box-local.slice\n\
+             slot_cpus=0-1;2-3\n\
+             slot_cpu_quota=200%\n\
+             light_cpus=0-1\n\
+             light_cpu_quota=100%\n",
+        )
+        .unwrap();
+        let boxes2 = load_boxes(&dir);
+        let issues = check_boxes(&boxes2);
+        for key in [
+            "cgroup_slice",
+            "slot_cpus",
+            "slot_cpu_quota",
+            "light_cpus",
+            "light_cpu_quota",
+        ] {
+            assert!(
+                issues
+                    .iter()
+                    .any(|msg| msg.contains(&format!("bad-mac: {key} is not supported when os=darwin"))),
+                "missing issue for {key}: {issues:?}"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

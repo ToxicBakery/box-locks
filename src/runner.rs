@@ -114,10 +114,10 @@ fn shlex_split(input: &str) -> Result<Vec<String>, ()> {
     Ok(words)
 }
 
-/// Return the duration in seconds of an initial timeout command, or None.
+/// Return the duration in seconds of an initial timeout or gtimeout command, or None.
 pub fn timeout_est(cmd: &str) -> Option<i64> {
     let words = shlex_split(cmd).ok()?;
-    if words.first().map(String::as_str) != Some("timeout") {
+    if !matches!(words.first().map(String::as_str), Some("timeout" | "gtimeout")) {
         return None;
     }
 
@@ -1139,19 +1139,22 @@ pub fn run_job(
             None if box_cfg.preserve_cwd => Some(req.cwd.as_str()),
             None => None,
         };
-        let slots_str: Option<String> =
-            if cpus.is_some() || cpu_quota.is_some() || !box_cfg.cgroup_slice.is_empty() {
-                Some(
-                    started
-                        .slots
-                        .iter()
-                        .map(usize::to_string)
-                        .collect::<Vec<_>>()
-                        .join(","),
-                )
-            } else {
-                None
-            };
+        let slots_str: Option<String> = if cpus.is_some()
+            || cpu_quota.is_some()
+            || threads.is_some()
+            || (box_cfg.os != "darwin" && !box_cfg.cgroup_slice.is_empty())
+        {
+            Some(
+                started
+                    .slots
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            )
+        } else {
+            None
+        };
         let env = remote::job_env(
             &box_cfg.name,
             &req.id,
@@ -1374,6 +1377,8 @@ mod tests {
             Some(600)
         );
         assert_eq!(timeout_est("timeout -k60 5m true"), Some(300));
+        assert_eq!(timeout_est("gtimeout 85m bash run.sh"), Some(5100));
+        assert_eq!(timeout_est("gtimeout -k 60 5m true"), Some(300));
         assert_eq!(timeout_est("echo timeout 5m"), None);
     }
 }

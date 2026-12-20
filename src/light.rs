@@ -253,12 +253,15 @@ fn run_light_process(
     let limit_s = qconf.light_timeout;
     let hard_real_s = clock.real(limit_s as f64);
     let (cpus, cpu_quota, threads) = remote::slot_resources(box_cfg, None, true);
-    let slots_env =
-        if cpus.is_some() || cpu_quota.is_some() || !box_cfg.cgroup_slice.is_empty() {
-            Some("light")
-        } else {
-            None
-        };
+    let slots_env = if cpus.is_some()
+        || cpu_quota.is_some()
+        || threads.is_some()
+        || (box_cfg.os != "darwin" && !box_cfg.cgroup_slice.is_empty())
+    {
+        Some("light")
+    } else {
+        None
+    };
     let job_env = remote::job_env(
         &box_cfg.name,
         "light",

@@ -1,6 +1,7 @@
 //! Command-line parsers and entry points for box queue tools.
 
 pub mod config_cmd;
+pub mod hostpulse;
 pub mod install;
 pub mod mode;
 pub mod queue;
@@ -87,6 +88,7 @@ pub fn dispatch(cmd_name: &str, rest: &[String], env: &HashMap<String, String>) 
         "box-guard" | "box-guard.sh" | "guard" => guard::main_guard(rest, env, false),
         "box-guard-agy" | "box-guard-agy.sh" => guard::main_guard(rest, env, true),
         "box-install" | "install" => install::main_install(rest, env),
+        "box-hostpulse" | "hostpulse" => hostpulse::main_hostpulse(rest, env),
         _ => {
             eprintln!("box: unknown command '{cmd_name}'");
             EX_USAGE

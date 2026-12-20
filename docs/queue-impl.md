@@ -186,3 +186,23 @@ user cgroup slice (`box-local.slice`).
   `local_guard_exempt`, and `eval "$(<cmd> ...)"` for commands in `local_guard_eval_exempt` pass.
   Extra owner-only commands come from `owner_commands`, and `local_box` sets the box name shown in
   refusal messages. All other direct local commands are blocked.
+
+## 13. macOS as the central host
+
+The native Rust `boxq` binary supports macOS (`arm64` and `x86_64`) as the central host.
+
+- Process inspection: `boxq` uses `libproc` (`PROC_PIDTBSDINFO`) and `getsid` on macOS for liveness
+  checks and agent identity.
+- Local macOS box config: use `transport=local`, `os=darwin`, `preserve_cwd=true`, `slots`, and
+  `threads` (see `config/examples/macos-host.conf`). The `ssh` key is optional when
+  `transport=local`.
+- Unsupported Linux keys: `box-config check` reports an error when `cgroup_slice`, `slot_cpus`,
+  `slot_cpu_quota`, `light_cpus`, or `light_cpu_quota` is set with `os=darwin`. `box-run` never
+  emits `systemd-run` or `taskset` for `os=darwin`.
+- Thread allocation: when `threads` is set on a box without CPU sets or quotas, `box-run` sets
+  `BOX_SLOTS` and `BOX_THREADS` to the slot share for shared, exclusive, and light jobs.
+- Command guard and estimates: `box-guard` handles `gtimeout`, `caffeinate`, `arch`, and
+  `taskpolicy` wrappers, and `box-run` reads `gtimeout` durations when `--est` is absent.
+- Install and release builds: install with `./dist/boxq-darwin-arm64 install --repo .` (or
+  `boxq-darwin-x86_64`). Use `scripts/build-release.sh --all --linux-box <box>` to build all four
+  targets from a macOS central host.

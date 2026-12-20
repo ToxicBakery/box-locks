@@ -295,6 +295,11 @@ fn format_config_show(boxes: &BTreeMap<String, BoxConfig>, qconf: &QueueConfig) 
             if !cfg.light_cpu_quota.is_empty() {
                 lines.push(format!("  light_cpu_quota={}", cfg.light_cpu_quota));
             }
+            if cfg.hostpulse_disabled {
+                lines.push("  hostpulse_data_dir=off".to_string());
+            } else if !cfg.hostpulse_data_dir.is_empty() {
+                lines.push(format!("  hostpulse_data_dir={}", cfg.hostpulse_data_dir));
+            }
         }
     }
 
@@ -355,6 +360,9 @@ fn format_config_show(boxes: &BTreeMap<String, BoxConfig>, qconf: &QueueConfig) 
             format_duration(qconf.tombstone_keep as f64)
         ),
     ]);
+    if !qconf.hostpulse_data_dir.is_empty() {
+        lines.push(format!("  hostpulse_data_dir={}", qconf.hostpulse_data_dir));
+    }
     lines.join("\n")
 }
 

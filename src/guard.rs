@@ -20,7 +20,16 @@ const BOX_COMMANDS: &[&str] = &[
 ];
 const REMOTE_TOOLS: &[&str] = &["ssh", "scp", "rsync", "sftp", "sshfs"];
 const SHELL_NAMES: &[&str] = &["sh", "bash", "dash", "zsh", "ksh"];
-const SAFE_LOCAL_WRAPPERS: &[&str] = &["timeout", "stdbuf", "env", "command", "exec", "time"];
+const SAFE_LOCAL_WRAPPERS: &[&str] = &[
+    "timeout",
+    "gtimeout",
+    "caffeinate",
+    "stdbuf",
+    "env",
+    "command",
+    "exec",
+    "time",
+];
 const VALID_LOCAL_GUARDS: &[&str] = &["off", "warn", "enforce"];
 
 /// One shell word token and any local command substitutions inside it.
@@ -862,7 +871,7 @@ fn extract_command(seg: &Segment) -> ParsedCommand {
             continue;
         }
         let base = basename_word(t);
-        if base == "timeout" {
+        if matches!(base, "timeout" | "gtimeout") {
             wrappers.push(base.to_string());
             i += 1;
             while i < n && words[i].text.starts_with('-') {
@@ -876,6 +885,73 @@ fn extract_command(seg: &Segment) -> ParsedCommand {
                 }
             }
             i += 1; // duration argument
+            continue;
+        }
+        if base == "caffeinate" {
+            wrappers.push(base.to_string());
+            i += 1;
+            while i < n {
+                let wt = words[i].text.as_str();
+                if wt == "--" {
+                    i += 1;
+                    break;
+                }
+                if !wt.starts_with('-') || wt == "-" {
+                    break;
+                }
+                if matches!(wt, "-t" | "-w") {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if base == "arch" {
+            wrappers.push(base.to_string());
+            i += 1;
+            while i < n {
+                let wt = words[i].text.as_str();
+                if wt == "--" {
+                    i += 1;
+                    break;
+                }
+                if !wt.starts_with('-') || wt == "-" {
+                    break;
+                }
+                if matches!(wt, "-d" | "-e") {
+                    if wt == "-e"
+                        && words
+                            .get(i + 1)
+                            .is_some_and(|v| v.text == "BOX_LEAD_ADMIN=1")
+                    {
+                        has_lead_admin = true;
+                    }
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if base == "taskpolicy" {
+            wrappers.push(base.to_string());
+            i += 1;
+            while i < n {
+                let wt = words[i].text.as_str();
+                if wt == "--" {
+                    i += 1;
+                    break;
+                }
+                if !wt.starts_with('-') || wt == "-" {
+                    break;
+                }
+                if matches!(wt, "-c" | "-d" | "-g" | "-p" | "-t" | "-l") {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
             continue;
         }
         if base == "nice" {
@@ -1414,5 +1490,37 @@ mod tests {
         );
         assert!(!check_command("eval \"$(orchestrator-pick --next)\"", &cfg, None).blocked);
         assert!(!check_command("orchestrator-tasks list", &cfg, None).blocked);
+    }
+
+    #[test]
+    fn test_macos_wrappers_in_guard() {
+        let cfg_off = test_cfg("off");
+        assert!(check_command("gtimeout 20 ssh worker-01 ls", &cfg_off, None).blocked);
+        assert!(check_command("caffeinate -i ssh worker-01 ls", &cfg_off, None).blocked);
+        assert!(check_command("caffeinate -t 60 box-mode worker-01 off", &cfg_off, None).blocked);
+        assert!(check_command("arch -arm64 ssh worker-01 ls", &cfg_off, None).blocked);
+        assert!(check_command("arch -x86_64 box-mode worker-01 off", &cfg_off, None).blocked);
+        assert!(
+            !check_command(
+                "arch -arm64 -e BOX_LEAD_ADMIN=1 box-mode worker-01 off",
+                &cfg_off,
+                None
+            )
+            .blocked
+        );
+        assert!(check_command("taskpolicy -b ssh worker-01 ls", &cfg_off, None).blocked);
+        assert!(check_command("taskpolicy -c utility box-mode worker-01 off", &cfg_off, None).blocked);
+
+        let cfg_enf = test_cfg("enforce");
+        assert!(
+            !check_command("caffeinate -i box-run workstation --est 5m -- true", &cfg_enf, None)
+                .blocked
+        );
+        assert!(
+            !check_command("gtimeout 30 box-run workstation --light -- ls", &cfg_enf, None).blocked
+        );
+        assert!(check_command("caffeinate -i ls", &cfg_enf, None).blocked);
+        assert!(check_command("arch -arm64 ls", &cfg_enf, None).blocked);
+        assert!(check_command("taskpolicy -b ls", &cfg_enf, None).blocked);
     }
 }
