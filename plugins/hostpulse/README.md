@@ -1,6 +1,6 @@
 # hostpulse Plugin for box-locks
 
-This plugin connects `box-locks` to `hostpulse` without changes to `hostpulse`.
+This plugin connects `box-locks` to [hostpulse](https://github.com/ToxicBakery/hostpulse) without changes to `hostpulse`.
 It shows each box mode, slot usage, exclusive lock state, active jobs, and queue count on each host card in `hostpulse-watcher`.
 
 ## Architecture
@@ -17,7 +17,9 @@ It shows each box mode, slot usage, exclusive lock state, active jobs, and queue
 
 ### 1. Prepare the Data Folder on Each Monitored Host
 
-On Linux, `hostpulse-agent` runs with `DynamicUser=yes` and `ProtectHome=yes`.
+Install `hostpulse-agent` on each monitored host and `hostpulse-watcher` on the dashboard host from [hostpulse](https://github.com/ToxicBakery/hostpulse) first.
+
+On Linux, `hostpulse-agent` runs with `DynamicUser=yes` and `ProtectSystem=strict`.
 Put the data folder outside `/home` with mode `0755`, owned by the SSH user of `box-locks`:
 
 ```sh

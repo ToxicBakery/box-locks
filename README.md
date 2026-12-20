@@ -90,7 +90,7 @@ All commands dispatch from the single `boxq` binary via symlinks or `boxq <comma
 | `box-queue` | View queue, test `--what-if`, inspect `--history`, or run `cancel`, `bump`, `move`, `retarget`, `set` |
 | `box-config` | Validate box configs, SSH access, and agy guard hooks (`check [--no-ssh]`, `show`) |
 | `box-guard` / `box-guard-agy` | Run PreToolUse command policy checks for Claude Code or Antigravity |
-| `boxq hostpulse` | Publish per-box `box-locks.json` state for `hostpulse-agent` (`dump`, `push`, `watch`) |
+| `boxq hostpulse` | Publish per-box `box-locks.json` state for [hostpulse](https://github.com/ToxicBakery/hostpulse) (`dump`, `push`, `watch`) |
 | `boxq install` | Run safety checks, back up current files, install `boxq` and symlinks, or `--restore` a backup |
 
 ### Exit Codes
@@ -167,7 +167,7 @@ node --test tests/test_hostpulse_watcher.mjs
 
 - `docs/queue-design.md`: Full queue architecture, scheduler math, worked examples, and JSON schema.
 - `docs/queue-impl.md`: Implementation decisions, clock rules, agent identity, drain mode, and local host cgroup caps.
-- `plugins/hostpulse/README.md`: Setup and schema for the `hostpulse` dashboard plugin.
+- `plugins/hostpulse/README.md`: Setup and schema for the [hostpulse](https://github.com/ToxicBakery/hostpulse) dashboard plugin.
 
 ## License
 
