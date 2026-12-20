@@ -1,0 +1,169 @@
+# box-locks
+
+`box-locks` is a file-locked job queue, host lock system, and command guard for shared compute boxes.
+It coordinates multiple agents and human users across Linux and macOS compute hosts without a daemon.
+
+The repository ships a native Rust multicall binary (`boxq`) for Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`).
+The original Python 3.12+ implementation stays in `boxq/` during the switch period.
+
+## Goals
+
+- **Share compute boxes fairly**: Give each agent fair access through round-robin order and per-box quotas.
+- **Keep queue state crash-safe**: Use kernel `flock` locks and atomic file renames with no daemon process.
+- **Give predictable start times**: Require run-time estimates (`--est`) so the scheduler calculates ETAs and upper limits (`eta_latest`).
+- **Protect benchmarks and maintenance**: Enforce exclusive access, idle settle windows, hard time limits, and a safe `drain` mode.
+- **Stop orphan remote jobs**: Terminate remote process groups at the hard limit or when the local SSH pipe closes.
+- **Contain local host compute**: Route local commands through `box-run` with per-slot CPU sets, cgroup slices, and a default-deny hook guard.
+- **Run fast on Linux and macOS**: Provide one self-contained native binary with minimal startup overhead for hooks and CLI commands.
+
+## Features
+
+### Queue and Scheduler
+
+- **Daemonless design**: Each `box-run` waiter holds `queue.lock` briefly to clean state, calculate the schedule, and start its job.
+- **Conservative backfill**: Requests sort by `(-priority, sub, frozen, round, seq)`. A later request starts early only if it finishes, at its hard limit, before each earlier reservation.
+- **Freeze and sticky box**: When a request ETA enters `freeze_window` (default `15m`), the request freezes on its reserved box. New requests cannot pass it.
+- **Flexible targets**: Target one box (`worker-01`), a class (`@worker`), a list (`--any a,b`), or tags (`--tag gpu`).
+- **Crash recovery**: Dead waiters, zombies, reused PIDs, and lost slot locks clear automatically. Corrupt `queue.json` falls back to `queue.json.bak` or rebuilds active jobs from `slotN.info` files.
+
+### Job Kinds
+
+| Kind | Invocation | Slots | Queued | Purpose |
+|---|---|---|---|---|
+| Shared | `box-run TARGET --est DUR -- <cmd>` | 1 | Yes | Builds, tests, and standard compute jobs |
+| Exclusive | `box-run TARGET --exclusive --est DUR -- <cmd>` | All | Yes | Timed benchmarks and isolated hardware runs |
+| Light | `box-run BOX --light -- <cmd>` | 0 | No | Short checks under 60 s (`git`, `ls`, `ps`, `rg`) |
+| Copy | `box-cp BOX -- rsync\|scp <args>` | 0 | No | File transfers with a 30 m default limit |
+
+For class targets (`@worker`), `box-run` supports `--push LOCAL:REMOTE` before the command and `--pull REMOTE:LOCAL` after the command.
+
+### Time Limits and History
+
+- **Hard limit**: Each queued job stops at `est + max(est * grace_factor, grace_min)` (default `est + max(25%, 10m)`).
+- **Embedded remote wrapper**: `boxq` embeds `boxq/remote_wrap.sh` (Bash 3.2+ on macOS and Bash 5 on Linux). The wrapper starts each command in a new process group. It sends `SIGTERM` and then `SIGKILL` at the hard limit or on stdin EOF.
+- **Run-time history**: Finished jobs append records to `history.jsonl`. `box-queue --history` shows `real/est` ratios, and `box-run` prints a hint when recent jobs for a label exceed `1.2x` their estimate.
+
+### Owner Modes and Maintenance
+
+`box-mode <box|@class> <mode>` controls box availability:
+
+- `shared`: Shared and exclusive jobs start normally.
+- `exclusive-only`: Only exclusive jobs start; shared requests stay queued.
+- `drain`: Active jobs finish, light jobs and copies stay permitted, and new queue jobs fail with exit code `77`.
+- `hold`: The owner uses the box; queued requests stay in the queue with optional `--until TIME` and `--note TEXT`.
+- `off`: The box is down or paused; queued requests stay until `--wait` ends or the mode changes.
+
+### Local Host Isolation
+
+A box config can define `cgroup_slice`, `slot_cpus`, `slot_cpu_quota`, `light_cpus`, `light_cpu_quota`, and `preserve_cwd=true`.
+On Linux boxes with these keys, `box-run` wraps jobs in `systemd-run --user --scope` and `taskset -c`.
+It also exports `BOX_SLOTS`, `BOX_CPUS`, and `BOX_THREADS`, and keeps the caller folder.
+
+### PreToolUse Command Guard
+
+`box-guard` (Claude Code) and `box-guard-agy` (Antigravity CLI) parse shell commands with a quote-aware parser.
+The guard checks heredocs, `$()` substitutions, backticks, `bash -c`, and wrapper tools (`env`, `timeout`, `nice`, `taskset`, `sudo`).
+
+- Blocks direct `ssh`, `scp`, `rsync`, `sftp`, and `sshfs` calls to configured boxes.
+- Blocks owner actions (`box-mode`, `box-queue bump|move|retarget`, `box-queue set --limit-free`, `box-config check`, and any extra commands in `owner_commands`) without `BOX_LEAD_ADMIN=1`.
+- Enforces `local_guard=enforce` (or `warn`) in `queue.conf` so direct local commands must use `box-run <local_box>`, with optional `local_guard_exempt` and `local_guard_eval_exempt` lists.
+
+### Native Linux and macOS Support
+
+- **Linux**: Reads process state, start ticks, parent PID, and session ID from `/proc/<pid>/stat` and `/proc/<pid>/comm`.
+- **macOS**: Reads process state, start timestamp, parent PID, and command name via `libproc` (`PROC_PIDTBSDINFO`) and `getsid`.
+- **File locks**: Uses BSD `flock` with `O_CLOEXEC` on both platforms so child processes never inherit lock descriptors.
+
+## Commands
+
+All commands dispatch from the single `boxq` binary via symlinks or `boxq <command>`:
+
+| Command | Role |
+|---|---|
+| `box-run` | Validate, queue, and run a shared, exclusive, or `--light` job |
+| `box-cp` | Validate and run `rsync` or `scp` to or from one box |
+| `box-status` | Show box modes, active slots, drain state, and queues (`--json` supported) |
+| `box-mode` | Change box mode, `--until`, `--note`, `--slots`, `--cancel-queue`, or `--stop-running` |
+| `box-queue` | View queue, test `--what-if`, inspect `--history`, or run `cancel`, `bump`, `move`, `retarget`, `set` |
+| `box-config` | Validate box configs, SSH access, and agy guard hooks (`check [--no-ssh]`, `show`) |
+| `box-guard` / `box-guard-agy` | Run PreToolUse command policy checks for Claude Code or Antigravity |
+| `boxq install` | Run safety checks, back up current files, install `boxq` and symlinks, or `--restore` a backup |
+
+### Exit Codes
+
+- `0` or remote exit code: Command completed.
+- `64`: Usage error, unknown box, invalid option, or invalid estimate.
+- `75`: Refused for now (wait ended, mode `hold`/`off`, quota limit, or light/copy slots busy).
+- `76`: Stopped at the hard time limit.
+- `77`: Cancelled by the owner or agent, or all target boxes are in `drain` mode.
+
+## Configuration and State
+
+Configuration files live in `~/.config/box-locks/` (override with `BOX_CONF_DIR`):
+
+- `queue.conf`: Global defaults (`grace_factor`, `grace_min`, `freeze_window`, `overrun_step`, `require_est`, `local_guard`, `local_box`, `owner_commands`, `local_guard_exempt`, `local_guard_eval_exempt`, quotas, timeouts, and `light_rate`). See `config/queue.conf`.
+- `<box>.conf`: Per-box options (`ssh`, `hosts`, `class`, `tags`, `slots`, `mode`, `os`, `perf_epoch`, `transport`, `copy_tool`, per-box quota overrides, and optional cgroup/CPU limits). See `config/examples/`.
+
+Runtime state lives in `~/.local/state/box-locks/` (override with `BOX_STATE_DIR`):
+
+- `queue.lock`, `queue.json`, `queue.json.bak`, `queue.epoch`, `errors.log`
+- `history.jsonl`, `history.lock`, `light-rate.json`, `light-rate.lock`
+- `<box>/slotN.lock`, `<box>/slotN.info`, `<box>/light.lock.K`, `<box>/copy.lock.K`
+
+## Build and Install
+
+Build release binaries into `dist/`:
+
+```bash
+# Build native targets for this host OS.
+./scripts/build-release.sh
+
+# Build Linux x86_64 and aarch64 targets on a Linux host.
+./scripts/build-release.sh --linux
+
+# Build macOS arm64 and x86_64 targets (locally on macOS, or via a remote macOS box).
+./scripts/build-release.sh --macos --macos-box macos-01
+
+# Build all four Linux and macOS targets from a Linux host.
+./scripts/build-release.sh --all --macos-box macos-01
+```
+
+Check and install `boxq` when no job is active:
+
+```bash
+# Preview safety checks, backup list, and links without changes.
+./dist/boxq-linux-x86_64 install --dry-run --repo . --bin ./dist/boxq-linux-x86_64
+
+# Install boxq, command symlinks, and hook wrappers.
+./dist/boxq-linux-x86_64 install --repo . --bin ./dist/boxq-linux-x86_64
+
+# Restore a previous backup folder if necessary.
+./dist/boxq-linux-x86_64 install --restore ~/.local/share/box-locks/backup-<timestamp>
+```
+
+## Tests
+
+Run the Rust unit and integration tests and linter:
+
+```bash
+cargo test
+cargo clippy --all-targets -- -D warnings
+```
+
+Run the Python parity suite, hook suite, and 5x concurrency gate against the Rust binary:
+
+```bash
+cargo build --release
+BOX_TEST_BIN="$PWD/target/release/boxq" bash tests/test_hook.sh
+BOX_TEST_BIN="$PWD/target/release/boxq" python3 -m unittest discover -s tests -t . -v
+BOX_TEST_BIN="$PWD/target/release/boxq" bash tests/run_gate.sh
+```
+
+## Documentation
+
+- `docs/queue-design.md`: Full queue architecture, scheduler math, worked examples, and JSON schema.
+- `docs/queue-impl.md`: Implementation decisions, clock rules, agent identity, drain mode, and local host cgroup caps.
+
+## License
+
+This project uses the Apache License, Version 2.0. See `LICENSE`.

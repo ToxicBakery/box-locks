@@ -1,0 +1,28 @@
+[package]
+name = "boxq"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Queue, lock, and guard tools for shared compute boxes."
+
+[[bin]]
+name = "boxq"
+path = "src/main.rs"
+
+[lib]
+name = "boxq"
+path = "src/lib.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+libc = "0.2"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+signal-hook = "0.3"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# box-mode: set the owner mode of a compute box or class. See docs/queue-design.md and `box-mode --help`.
+here="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+PYTHONPATH="${here}${PYTHONPATH:+:${PYTHONPATH}}" exec python3 -m boxq.cli box-mode "$@"

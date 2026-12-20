@@ -1,0 +1,638 @@
+//! End-to-end integration tests for the multicall boxq binary (Linux and macOS).
+
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde_json::Value;
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn bin_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_boxq"))
+}
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+struct TestDir {
+    path: PathBuf,
+}
+
+impl TestDir {
+    fn new(tag: &str) -> Self {
+        let p = std::env::temp_dir().join(format!(
+            "boxq-int-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        Self { path: p }
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn run_bin(
+    exe: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    stdin_data: Option<&str>,
+) -> Output {
+    let mut cmd = Command::new(exe);
+    cmd.args(args);
+    cmd.env_remove("BOX_AGENT")
+        .env_remove("BOX_CONF_DIR")
+        .env_remove("BOX_STATE_DIR")
+        .env_remove("BOX_HOME")
+        .env_remove("BOX_CLOCK_SCALE")
+        .env_remove("BOX_CLOCK_EPOCH")
+        .env_remove("BOX_PASS_S")
+        .env_remove("BOX_LEAD_ADMIN")
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env_remove("AGY_CONVERSATION_ID");
+    for &(k, v) in envs {
+        cmd.env(k, v);
+    }
+    if stdin_data.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().expect("spawn boxq");
+    if let Some(data) = stdin_data {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(data.as_bytes());
+        }
+    }
+    child.wait_with_output().expect("wait boxq")
+}
+
+#[test]
+fn test_multicall_symlinks_help_and_dispatch() {
+    let tmp = TestDir::new("multicall");
+    let links = tmp.path.join("links");
+    let conf = tmp.path.join("conf");
+    let state = tmp.path.join("state");
+    fs::create_dir_all(&links).unwrap();
+    fs::create_dir_all(&conf).unwrap();
+    fs::create_dir_all(&state).unwrap();
+
+    fs::write(
+        conf.join("local1.conf"),
+        "ssh=local1\nhosts=local1\nclass=local\nslots=2\nmode=shared\ntransport=local\n",
+    )
+    .unwrap();
+
+    let bin = bin_path();
+    for name in [
+        "box-run",
+        "box-cp",
+        "box-status",
+        "box-mode",
+        "box-queue",
+        "box-config",
+        "box-guard.sh",
+        "box-guard-agy.sh",
+    ] {
+        symlink(&bin, links.join(name)).unwrap();
+    }
+
+    for (name, needle) in [
+        ("box-run", "usage: box-run"),
+        ("box-cp", "usage: box-cp"),
+        ("box-status", "usage: box-status"),
+        ("box-mode", "usage: box-mode"),
+        ("box-queue", "box-queue [TARGET] [--json]"),
+        ("box-config", "box-config check [--no-ssh]"),
+    ] {
+        for flag in ["--help", "-h"] {
+            let out = run_bin(&links.join(name), &[flag], &[], None);
+            assert_eq!(out.status.code(), Some(0), "{name} {flag}");
+            assert!(String::from_utf8_lossy(&out.stdout).contains(needle));
+            assert!(out.stderr.is_empty());
+        }
+    }
+
+    let cdir = conf.to_string_lossy().to_string();
+    let sdir = state.to_string_lossy().to_string();
+    let envs = [("BOX_CONF_DIR", cdir.as_str()), ("BOX_STATE_DIR", sdir.as_str())];
+
+    let status_out = run_bin(&links.join("box-status"), &[], &envs, None);
+    assert_eq!(status_out.status.code(), Some(0));
+    let st_text = String::from_utf8_lossy(&status_out.stdout);
+    assert!(st_text.contains("local1: mode=shared slots=2 class=local"));
+
+    // --help after -- goes to the command, not box-run help.
+    let run_out = run_bin(
+        &links.join("box-run"),
+        &["local1", "--est", "1m", "--", "printf", "%s", "--help"],
+        &envs,
+        None,
+    );
+    assert_eq!(run_out.status.code(), Some(0));
+    let run_stdout = String::from_utf8_lossy(&run_out.stdout);
+    assert!(run_stdout.lines().any(|l| l == "--help"));
+    assert!(!run_stdout.contains("usage: box-run"));
+
+    // Guard symlinks dispatch to Claude Code mode (exit 2) and Agy JSON mode (exit 0 + deny).
+    let claude_payload = r#"{"tool_input":{"command":"ssh local1 ls"}}"#;
+    let g_out = run_bin(&links.join("box-guard.sh"), &[], &envs, Some(claude_payload));
+    assert_eq!(g_out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&g_out.stderr).contains("Blocked by box-guard"));
+
+    let agy_payload = r#"{"toolCall":{"args":{"CommandLine":"ssh local1 ls"}}}"#;
+    let ga_out = run_bin(
+        &links.join("box-guard-agy.sh"),
+        &[],
+        &envs,
+        Some(agy_payload),
+    );
+    assert_eq!(ga_out.status.code(), Some(0));
+    let ga_json: Value = serde_json::from_slice(&ga_out.stdout).unwrap();
+    assert_eq!(ga_json["decision"], "deny");
+
+    let agy_ok = r#"{"toolCall":{"args":{"CommandLine":"box-status"}}}"#;
+    let ga_allow = run_bin(&links.join("box-guard-agy.sh"), &[], &envs, Some(agy_ok));
+    assert_eq!(ga_allow.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&ga_allow.stdout).trim(), "{}");
+}
+
+#[test]
+fn test_boxq_install_dry_run_install_and_restore() {
+    let tmp = TestDir::new("install");
+    let home = tmp.path.join("home");
+    let fake_repo = tmp.path.join("repo");
+    let bin_dir = home.join(".local/bin");
+    let lib_dir = home.join(".local/lib");
+    let hook_dir = home.join(".claude/hooks");
+    let agy_hook_dir = home.join(".gemini/config/hooks");
+    let conf_dir = home.join(".config/box-locks");
+    let state_dir = home.join(".local/state/box-locks");
+
+    for d in [
+        &bin_dir,
+        &lib_dir,
+        &hook_dir,
+        &agy_hook_dir,
+        &conf_dir,
+        &state_dir.join("worker-01"),
+        &state_dir.join("macos-01"),
+        &fake_repo.join("config/install-keys"),
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    fs::copy(
+        repo_root().join("config/queue.conf"),
+        fake_repo.join("config/queue.conf"),
+    )
+    .unwrap();
+    fs::write(
+        fake_repo.join("config/install-keys/worker-01.keys"),
+        "hosts=worker-01 worker 192.0.2.11\nclass=worker\ntags=gpu\n",
+    )
+    .unwrap();
+    fs::write(
+        fake_repo.join("config/install-keys/macos-01.keys"),
+        "hosts=macos-01 macos-box 192.0.2.20\nclass=macos\nos=darwin\ncopy_tool=rsync\n",
+    )
+    .unwrap();
+
+    for cmd in ["box-run", "box-cp", "box-status", "box-mode"] {
+        fs::write(bin_dir.join(cmd), format!("#!/bin/sh\necho legacy-{cmd}\n")).unwrap();
+    }
+    fs::write(lib_dir.join("box-lock.sh"), "# legacy lib\n").unwrap();
+    fs::write(hook_dir.join("box-guard.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+    fs::write(agy_hook_dir.join("box-guard-agy.sh"), "#!/bin/sh\necho {}\n").unwrap();
+    fs::write(
+        conf_dir.join("worker-01.conf"),
+        "ssh=worker-01\nslots=2\nmode=off\n",
+    )
+    .unwrap();
+    fs::write(
+        conf_dir.join("macos-01.conf"),
+        "ssh=192.0.2.20\nslots=2\nmode=shared\n",
+    )
+    .unwrap();
+
+    let bin = bin_path();
+    let home_s = home.to_string_lossy().to_string();
+    let repo_s = fake_repo.to_string_lossy().to_string();
+    let bin_s = bin.to_string_lossy().to_string();
+
+    // 1. Dry-run must leave home untouched and return 0.
+    let dry = run_bin(
+        &bin,
+        &[
+            "install",
+            "--dry-run",
+            "--repo",
+            &repo_s,
+            "--home",
+            &home_s,
+            "--bin",
+            &bin_s,
+        ],
+        &[("HOME", &home_s)],
+        None,
+    );
+    assert_eq!(
+        dry.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&dry.stdout),
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    assert!(!bin_dir.join("boxq").exists());
+    assert!(lib_dir.join("box-lock.sh").exists());
+    assert!(!conf_dir.join("queue.conf").exists());
+
+    // 2. Real install succeeds, installs binary + symlinks, removes legacy lib, updates configs.
+    let inst = run_bin(
+        &bin,
+        &[
+            "install",
+            "--repo",
+            &repo_s,
+            "--home",
+            &home_s,
+            "--bin",
+            &bin_s,
+        ],
+        &[("HOME", &home_s)],
+        None,
+    );
+    assert_eq!(
+        inst.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&inst.stdout),
+        String::from_utf8_lossy(&inst.stderr)
+    );
+    assert!(bin_dir.join("boxq").is_file());
+    assert!(!lib_dir.join("box-lock.sh").exists());
+    assert!(conf_dir.join("queue.conf").is_file());
+    for link in [
+        "box-run",
+        "box-cp",
+        "box-status",
+        "box-mode",
+        "box-queue",
+        "box-config",
+        "box-guard",
+        "box-guard-agy",
+    ] {
+        assert!(fs::symlink_metadata(bin_dir.join(link))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+    assert!(hook_dir.join("box-guard.sh").is_file());
+    assert!(agy_hook_dir.join("box-guard-agy.sh").is_file());
+
+    // Installed hooks must work when invoked via `bash <hook>` (as Claude and Agy do).
+    let bash_claude = run_bin(
+        Path::new("bash"),
+        &[hook_dir.join("box-guard.sh").to_str().unwrap()],
+        &[("HOME", &home_s)],
+        Some(r#"{"tool_input":{"command":"ssh worker-01 ls"}}"#),
+    );
+    assert_eq!(bash_claude.status.code(), Some(2));
+
+    let bash_agy = run_bin(
+        Path::new("bash"),
+        &[agy_hook_dir.join("box-guard-agy.sh").to_str().unwrap()],
+        &[("HOME", &home_s)],
+        Some(r#"{"toolCall":{"args":{"CommandLine":"ssh worker-01 ls"}}}"#),
+    );
+    assert_eq!(bash_agy.status.code(), Some(0));
+    let bash_agy_json: Value = serde_json::from_slice(&bash_agy.stdout).unwrap();
+    assert_eq!(bash_agy_json["decision"], "deny");
+
+    // Installed symlinks must run box-status cleanly.
+    let check_run = run_bin(&bin_dir.join("box-status"), &[], &[("HOME", &home_s)], None);
+    assert_eq!(check_run.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&check_run.stdout).contains("worker-01: mode=off"));
+
+    // Protected keys in worker-01.conf stayed untouched while missing keys were added.
+    let worker_conf = fs::read_to_string(conf_dir.join("worker-01.conf")).unwrap();
+    assert!(worker_conf.contains("mode=off"));
+    assert!(worker_conf.contains("slots=2"));
+    assert!(worker_conf.contains("class=worker"));
+
+    // 3. Find backup folder and run --restore.
+    let backup_base = home.join(".local/share/box-locks");
+    let backup_dir = fs::read_dir(&backup_base)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.is_dir())
+        .expect("backup dir");
+    let backup_s = backup_dir.to_string_lossy().to_string();
+
+    let rest = run_bin(
+        &bin,
+        &["install", "--restore", &backup_s, "--home", &home_s],
+        &[("HOME", &home_s)],
+        None,
+    );
+    assert_eq!(
+        rest.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&rest.stdout),
+        String::from_utf8_lossy(&rest.stderr)
+    );
+    assert!(lib_dir.join("box-lock.sh").is_file());
+    assert!(!bin_dir.join("boxq").exists());
+    assert!(!bin_dir.join("box-queue").exists());
+    assert!(!bin_dir.join("box-config").exists());
+    let restored_run = fs::read_to_string(bin_dir.join("box-run")).unwrap();
+    assert!(restored_run.contains("legacy-box-run"));
+}
+
+#[test]
+fn test_boxq_install_refuses_busy_slot_and_active_queue() {
+    let tmp = TestDir::new("install-refuse");
+    let home = tmp.path.join("home");
+    let conf_dir = home.join(".config/box-locks");
+    let state_dir = home.join(".local/state/box-locks");
+    fs::create_dir_all(&conf_dir).unwrap();
+    fs::create_dir_all(state_dir.join("b1")).unwrap();
+    fs::write(
+        conf_dir.join("b1.conf"),
+        "ssh=b1\nhosts=b1\nslots=2\nmode=shared\n",
+    )
+    .unwrap();
+
+    // Hold a slot lock and write an active waiting request in queue.json.
+    let _slot_lock = boxq::liveness::take_lock(&state_dir.join("b1/slot1.lock")).unwrap();
+    fs::write(
+        state_dir.join("queue.json"),
+        r#"{"version":1,"next_seq":2,"reset_epoch":0,"requests":[{"id":"q1","state":"waiting"}],"tombstones":[]}"#,
+    )
+    .unwrap();
+
+    let bin = bin_path();
+    let repo = repo_root();
+    let home_s = home.to_string_lossy().to_string();
+    let repo_s = repo.to_string_lossy().to_string();
+    let bin_s = bin.to_string_lossy().to_string();
+
+    let out = run_bin(
+        &bin,
+        &[
+            "install",
+            "--repo",
+            &repo_s,
+            "--home",
+            &home_s,
+            "--bin",
+            &bin_s,
+        ],
+        &[("HOME", &home_s)],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("check 2 (slot locks): FAIL"));
+    assert!(stdout.contains("check 3 (queue.json): FAIL"));
+}
+
+#[test]
+fn test_queue_actions_and_mode_drain_end_to_end() {
+    let tmp = TestDir::new("qactions");
+    let conf = tmp.path.join("conf");
+    let state = tmp.path.join("state");
+    fs::create_dir_all(&conf).unwrap();
+    fs::create_dir_all(&state).unwrap();
+
+    fs::write(
+        conf.join("b1.conf"),
+        "ssh=b1\nhosts=b1\nclass=grp\nslots=2\nmode=shared\ntransport=local\n",
+    )
+    .unwrap();
+
+    let bin = bin_path();
+    let cdir = conf.to_string_lossy().to_string();
+    let sdir = state.to_string_lossy().to_string();
+    let base_env = [
+        ("BOX_CONF_DIR", cdir.as_str()),
+        ("BOX_STATE_DIR", sdir.as_str()),
+        ("BOX_AGENT", "tester"),
+    ];
+
+    // Run one job to populate history.jsonl.
+    let r = run_bin(
+        &bin,
+        &[
+            "box-run",
+            "b1",
+            "--est",
+            "1m",
+            "--label",
+            "smoke",
+            "--",
+            "echo",
+            "hello",
+        ],
+        &base_env,
+        None,
+    );
+    assert_eq!(r.status.code(), Some(0));
+
+    let hist = run_bin(
+        &bin,
+        &["box-queue", "--history", "--label", "smoke", "--json"],
+        &base_env,
+        None,
+    );
+    assert_eq!(hist.status.code(), Some(0));
+    let hist_arr: Value = serde_json::from_slice(&hist.stdout).unwrap();
+    assert_eq!(hist_arr.as_array().unwrap().len(), 1);
+    assert_eq!(hist_arr[0]["label"], "smoke");
+
+    // What-if returns probable_box b1.
+    let wi = run_bin(
+        &bin,
+        &["box-queue", "--what-if", "@grp", "--est", "5m", "--json"],
+        &base_env,
+        None,
+    );
+    assert_eq!(wi.status.code(), Some(0));
+    let wi_json: Value = serde_json::from_slice(&wi.stdout).unwrap();
+    assert_eq!(wi_json["probable_box"], "b1");
+    assert!(wi_json["id"].is_null());
+
+    // Drain mode refuses new queue jobs with exit code 77.
+    let drain = run_bin(
+        &bin,
+        &["box-mode", "b1", "drain", "--note", "bios"],
+        &base_env,
+        None,
+    );
+    assert_eq!(drain.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&drain.stdout).contains("drained (idle)"));
+
+    let refused = run_bin(
+        &bin,
+        &["box-run", "b1", "--est", "1m", "--", "true"],
+        &base_env,
+        None,
+    );
+    assert_eq!(refused.status.code(), Some(77));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("draining for maintenance (bios)"));
+}
+
+#[test]
+fn test_light_rate_limit_and_box_cp_and_push_pull() {
+    let tmp = TestDir::new("light-cp");
+    let conf = tmp.path.join("conf");
+    let state = tmp.path.join("state");
+    fs::create_dir_all(&conf).unwrap();
+    fs::create_dir_all(&state).unwrap();
+
+    fs::write(
+        conf.join("b1.conf"),
+        "ssh=b1\nhosts=b1\nclass=grp\nslots=2\nmode=shared\ntransport=local\nlight_rate=2/10m\n",
+    )
+    .unwrap();
+
+    let bin = bin_path();
+    let cdir = conf.to_string_lossy().to_string();
+    let sdir = state.to_string_lossy().to_string();
+    let envs = [
+        ("BOX_CONF_DIR", cdir.as_str()),
+        ("BOX_STATE_DIR", sdir.as_str()),
+        ("BOX_AGENT", "agent-x"),
+    ];
+
+    // Two light jobs succeed; third hits per-box light_rate=2/10m (exit 75).
+    for _ in 0..2 {
+        let r = run_bin(&bin, &["box-run", "b1", "--light", "--", "echo", "ok"], &envs, None);
+        assert_eq!(r.status.code(), Some(0));
+    }
+    let r3 = run_bin(&bin, &["box-run", "b1", "--light", "--", "echo", "ok"], &envs, None);
+    assert_eq!(r3.status.code(), Some(75));
+    assert!(String::from_utf8_lossy(&r3.stderr).contains("light_rate=2/10m"));
+
+    // box-cp rejects wrong host (exit 64).
+    let bad_cp = run_bin(
+        &bin,
+        &["box-cp", "b1", "--", "rsync", "-a", "a", "other:/tmp/b"],
+        &envs,
+        None,
+    );
+    assert_eq!(bad_cp.status.code(), Some(64));
+
+    // box-run --push and --pull work on transport=local.
+    let src_file = tmp.path.join("in.txt");
+    let mid_file = tmp.path.join("mid.txt");
+    let out_file = tmp.path.join("out.txt");
+    fs::write(&src_file, "payload-123\n").unwrap();
+
+    let push_spec = format!("{}:{}", src_file.display(), mid_file.display());
+    let pull_spec = format!("{}:{}", mid_file.display(), out_file.display());
+    let pp = run_bin(
+        &bin,
+        &[
+            "box-run",
+            "b1",
+            "--est",
+            "1m",
+            "--push",
+            &push_spec,
+            "--pull",
+            &pull_spec,
+            "--",
+            "true",
+        ],
+        &envs,
+        None,
+    );
+    assert_eq!(
+        pp.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&pp.stderr)
+    );
+    assert_eq!(fs::read_to_string(&out_file).unwrap(), "payload-123\n");
+}
+
+#[test]
+fn test_concurrent_shared_and_exclusive_native() {
+    let tmp = TestDir::new("conc-native");
+    let conf = tmp.path.join("conf");
+    let state = tmp.path.join("state");
+    fs::create_dir_all(&conf).unwrap();
+    fs::create_dir_all(&state).unwrap();
+
+    fs::write(
+        conf.join("b1.conf"),
+        "ssh=b1\nhosts=b1\nclass=grp\nslots=2\nmode=shared\ntransport=local\n",
+    )
+    .unwrap();
+
+    let bin = bin_path();
+    let cdir = conf.to_string_lossy().to_string();
+    let sdir = state.to_string_lossy().to_string();
+    let epoch = format!("{}", boxq::clock::real_now());
+
+    let mut handles = Vec::new();
+    for idx in 0..6 {
+        let bin_c = bin.clone();
+        let cdir_c = cdir.clone();
+        let sdir_c = sdir.clone();
+        let epoch_c = epoch.clone();
+        let is_excl = idx == 2;
+        handles.push(std::thread::spawn(move || {
+            let agent = format!("ag-{idx}");
+            let mut args = vec!["box-run", "b1", "--est", "5m", "--wait", "inf"];
+            if is_excl {
+                args.push("--exclusive");
+            }
+            args.extend(["--", "sleep", "0.15"]);
+            run_bin(
+                &bin_c,
+                &args,
+                &[
+                    ("BOX_CONF_DIR", cdir_c.as_str()),
+                    ("BOX_STATE_DIR", sdir_c.as_str()),
+                    ("BOX_AGENT", agent.as_str()),
+                    ("BOX_CLOCK_SCALE", "60"),
+                    ("BOX_CLOCK_EPOCH", epoch_c.as_str()),
+                    ("BOX_PASS_S", "0.05"),
+                ],
+                None,
+            )
+        }));
+    }
+
+    for (idx, h) in handles.into_iter().enumerate() {
+        let out = h.join().expect("thread join");
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "job {idx} failed: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // All 6 jobs finished cleanly and slots are free.
+    assert!(!boxq::liveness::slot_busy(&state.join("b1"), 1));
+    assert!(!boxq::liveness::slot_busy(&state.join("b1"), 2));
+    let hist = boxq::history::History::new(&state).entries();
+    assert_eq!(hist.len(), 6);
+}

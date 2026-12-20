@@ -1,0 +1,1334 @@
+//! Box configuration and global queue configuration.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::clock::parse_iso;
+use crate::duration::parse_duration;
+use crate::errors::{BoxError, BoxResult, EX_USAGE};
+use crate::model::Target;
+
+const VALID_MODES: &[&str] = &["shared", "exclusive-only", "drain", "hold", "off"];
+const VALID_OS: &[&str] = &["linux", "darwin"];
+const VALID_TRANSPORTS: &[&str] = &["ssh", "local"];
+const VALID_COPY_TOOLS: &[&str] = &["rsync", "scp"];
+const VALID_REQUIRE_EST: &[&str] = &["warn", "error"];
+const VALID_LOCAL_GUARDS: &[&str] = &["off", "warn", "enforce"];
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Return the base home folder from BOX_HOME or HOME.
+pub fn home_dir(env: &HashMap<String, String>) -> PathBuf {
+    if let Some(raw) = env.get("BOX_HOME").filter(|s| !s.is_empty()) {
+        return PathBuf::from(raw);
+    }
+    if let Some(raw) = env.get("HOME").filter(|s| !s.is_empty()) {
+        return PathBuf::from(raw);
+    }
+    PathBuf::from(".")
+}
+
+/// Return the config folder from BOX_CONF_DIR or the default path.
+pub fn conf_dir(env: &HashMap<String, String>) -> PathBuf {
+    if let Some(raw) = env.get("BOX_CONF_DIR").filter(|s| !s.is_empty()) {
+        return PathBuf::from(raw);
+    }
+    home_dir(env).join(".config").join("box-locks")
+}
+
+/// Return the state folder from BOX_STATE_DIR or the default path.
+pub fn state_dir(env: &HashMap<String, String>) -> PathBuf {
+    if let Some(raw) = env.get("BOX_STATE_DIR").filter(|s| !s.is_empty()) {
+        return PathBuf::from(raw);
+    }
+    home_dir(env)
+        .join(".local")
+        .join("state")
+        .join("box-locks")
+}
+
+pub fn strip_inline_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    for i in 0..bytes.len().saturating_sub(1) {
+        if (bytes[i] == b' ' || bytes[i] == b'\t') && bytes[i + 1] == b'#' {
+            return &line[..i];
+        }
+    }
+    line
+}
+
+fn parse_kv_file(path: &Path) -> (HashMap<String, String>, Vec<String>) {
+    let mut values = HashMap::new();
+    let mut problems = Vec::new();
+    let file_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(err) => {
+            problems.push(format!("{file_name}: cannot read file: {err}"));
+            return (values, problems);
+        }
+    };
+    for (idx, raw_line) in text.lines().enumerate() {
+        let lineno = idx + 1;
+        let stripped = raw_line.trim();
+        if stripped.is_empty() || stripped.starts_with('#') {
+            continue;
+        }
+        let cleaned = strip_inline_comment(raw_line);
+        let Some((raw_key, raw_val)) = cleaned.split_once('=') else {
+            problems.push(format!("{file_name}:{lineno}: line has no '='"));
+            continue;
+        };
+        let key = raw_key.trim();
+        let val = raw_val.trim();
+        if key.is_empty() {
+            problems.push(format!("{file_name}:{lineno}: empty key"));
+            continue;
+        }
+        values.insert(key.to_string(), val.to_string());
+    }
+    (values, problems)
+}
+
+fn split_list(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in text.split(|c: char| c.is_whitespace() || c == ',') {
+        if !item.is_empty() && !out.iter().any(|x| x == item) {
+            out.push(item.to_string());
+        }
+    }
+    out
+}
+
+fn parse_int(val: &str, minimum: i64) -> Result<i64, String> {
+    let num: i64 = val.parse().map_err(|_| "bad int".to_string())?;
+    if num < minimum {
+        return Err(format!("value must be at least {minimum}"));
+    }
+    Ok(num)
+}
+
+fn parse_float(val: &str, minimum: f64, strict: bool) -> Result<f64, String> {
+    let num: f64 = val.parse().map_err(|_| "bad float".to_string())?;
+    if !num.is_finite() {
+        return Err("value must be finite".to_string());
+    }
+    if strict && num <= minimum {
+        return Err(format!("value must be greater than {minimum}"));
+    }
+    if !strict && num < minimum {
+        return Err(format!("value must be at least {minimum}"));
+    }
+    Ok(num)
+}
+
+fn parse_pos_duration(val: &str, minimum: i64) -> Result<i64, String> {
+    let sec = parse_duration(val, 's', false)?
+        .ok_or_else(|| "duration must be finite".to_string())?;
+    if sec < minimum {
+        return Err(format!("duration must be at least {minimum}s"));
+    }
+    Ok(sec)
+}
+
+fn parse_bool(val: &str) -> Result<bool, String> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Ok(true),
+        "0" | "false" | "no" => Ok(false),
+        _ => Err(format!("bad boolean value '{val}'")),
+    }
+}
+
+fn parse_light_rate(val: &str) -> Result<Option<(usize, i64)>, String> {
+    let low = val.trim().to_ascii_lowercase();
+    if matches!(low.as_str(), "0" | "off" | "none") {
+        return Ok(None);
+    }
+    let parts: Vec<&str> = val.split('/').collect();
+    if parts.len() != 2 {
+        return Err(format!("bad light_rate value '{val}'"));
+    }
+    let count = parse_int(parts[0].trim(), 1)? as usize;
+    let window = parse_pos_duration(parts[1], 1)?;
+    Ok(Some((count, window)))
+}
+
+fn valid_cpu_spec(spec: &str) -> bool {
+    if spec.is_empty() {
+        return false;
+    }
+    for part in spec.split(',') {
+        if part.is_empty() {
+            return false;
+        }
+        if let Some((lo_s, hi_s)) = part.split_once('-') {
+            if lo_s.is_empty()
+                || hi_s.is_empty()
+                || !lo_s.bytes().all(|b| b.is_ascii_digit())
+                || !hi_s.bytes().all(|b| b.is_ascii_digit())
+            {
+                return false;
+            }
+            let Ok(lo) = lo_s.parse::<u32>() else {
+                return false;
+            };
+            let Ok(hi) = hi_s.parse::<u32>() else {
+                return false;
+            };
+            if lo > hi {
+                return false;
+            }
+        } else if !part.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn valid_cpu_quota(spec: &str) -> bool {
+    if spec == "infinity" {
+        return true;
+    }
+    let Some(num) = spec.strip_suffix('%') else {
+        return false;
+    };
+    !num.is_empty()
+        && !num.starts_with('0')
+        && num.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn valid_slice_name(spec: &str) -> bool {
+    let Some(stem) = spec.strip_suffix(".slice") else {
+        return false;
+    };
+    !stem.is_empty()
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'@' | b'-'))
+}
+
+/// Configuration of one compute box.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoxConfig {
+    pub name: String,
+    pub ssh: String,
+    pub hosts: Vec<String>,
+    pub cls: String,
+    pub tags: Vec<String>,
+    pub slots: usize,
+    pub mode: String,
+    pub mode_until: Option<f64>,
+    pub mode_note: String,
+    pub os: String,
+    pub threads: Option<usize>,
+    pub perf_epoch: String,
+    pub light_max: usize,
+    pub light_rate_count: Option<usize>,
+    pub light_rate_window: Option<i64>,
+    pub light_rate_disabled: bool,
+    pub max_est_shared: i64,
+    pub max_est_exclusive: i64,
+    pub max_slots_per_agent: Option<usize>,
+    pub max_queued_per_agent: Option<usize>,
+    pub max_exclusive_per_agent: Option<usize>,
+    pub transport: String,
+    pub copy_tool: String,
+    pub preserve_cwd: bool,
+    pub cgroup_slice: String,
+    pub slot_cpus: Vec<String>,
+    pub slot_cpu_quota: String,
+    pub light_cpus: String,
+    pub light_cpu_quota: String,
+    pub path: Option<PathBuf>,
+    pub problems: Vec<String>,
+    pub extra: BTreeMap<String, String>,
+}
+
+impl BoxConfig {
+    pub fn default_for(name: impl Into<String>) -> Self {
+        let n = name.into();
+        Self {
+            ssh: n.clone(),
+            hosts: vec![n.clone()],
+            cls: n.clone(),
+            name: n,
+            tags: Vec::new(),
+            slots: 2,
+            mode: "off".to_string(),
+            mode_until: None,
+            mode_note: String::new(),
+            os: "linux".to_string(),
+            threads: None,
+            perf_epoch: String::new(),
+            light_max: 3,
+            light_rate_count: None,
+            light_rate_window: None,
+            light_rate_disabled: false,
+            max_est_shared: 43_200,
+            max_est_exclusive: 10_800,
+            max_slots_per_agent: None,
+            max_queued_per_agent: None,
+            max_exclusive_per_agent: None,
+            transport: "ssh".to_string(),
+            copy_tool: "rsync".to_string(),
+            preserve_cwd: false,
+            cgroup_slice: String::new(),
+            slot_cpus: Vec::new(),
+            slot_cpu_quota: String::new(),
+            light_cpus: String::new(),
+            light_cpu_quota: String::new(),
+            path: None,
+            problems: Vec::new(),
+            extra: BTreeMap::new(),
+        }
+    }
+
+    /// Return the maximum estimate in seconds for the given job kind.
+    pub fn max_est(&self, kind: &str) -> Result<i64, String> {
+        match kind {
+            "shared" => Ok(self.max_est_shared),
+            "exclusive" => Ok(self.max_est_exclusive),
+            _ => Err(format!("unknown job kind: '{kind}'")),
+        }
+    }
+
+    /// Return (count, window_s) for light jobs on this box, or None when disabled.
+    pub fn effective_light_rate(&self, qconf: &QueueConfig) -> Option<(usize, i64)> {
+        if self.light_rate_disabled {
+            return None;
+        }
+        if let (Some(c), Some(w)) = (self.light_rate_count, self.light_rate_window) {
+            return Some((c, w));
+        }
+        Some((qconf.light_rate_count, qconf.light_rate_window))
+    }
+
+    pub fn effective_max_slots(&self, qconf: &QueueConfig) -> usize {
+        self.max_slots_per_agent
+            .unwrap_or(qconf.max_slots_per_agent)
+    }
+
+    pub fn effective_max_queued(&self, qconf: &QueueConfig) -> usize {
+        self.max_queued_per_agent
+            .unwrap_or(qconf.max_queued_per_agent)
+    }
+
+    pub fn effective_max_exclusive(&self, qconf: &QueueConfig) -> usize {
+        self.max_exclusive_per_agent
+            .unwrap_or(qconf.max_exclusive_per_agent)
+    }
+}
+
+/// Global queue configuration from queue.conf.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueueConfig {
+    pub grace_factor: f64,
+    pub grace_min: i64,
+    pub freeze_window: i64,
+    pub overrun_step: f64,
+    pub overrun_min: i64,
+    pub stop_margin: i64,
+    pub require_est: String,
+    pub local_guard: String,
+    pub local_box: String,
+    pub owner_commands: Vec<String>,
+    pub local_guard_exempt: Vec<String>,
+    pub local_guard_eval_exempt: Vec<String>,
+    pub default_est_shared: i64,
+    pub default_est_exclusive: i64,
+    pub max_slots_per_agent: usize,
+    pub max_queued_per_agent: usize,
+    pub max_exclusive_per_agent: usize,
+    pub heartbeat_timeout: i64,
+    pub light_timeout: i64,
+    pub light_rate_count: usize,
+    pub light_rate_window: i64,
+    pub copy_timeout: i64,
+    pub copy_max: usize,
+    pub tombstone_keep: i64,
+    pub extra: BTreeMap<String, String>,
+}
+
+impl Default for QueueConfig {
+    fn default() -> Self {
+        Self {
+            grace_factor: 0.25,
+            grace_min: 600,
+            freeze_window: 900,
+            overrun_step: 0.10,
+            overrun_min: 120,
+            stop_margin: 95,
+            require_est: "warn".to_string(),
+            local_guard: "off".to_string(),
+            local_box: String::new(),
+            owner_commands: Vec::new(),
+            local_guard_exempt: Vec::new(),
+            local_guard_eval_exempt: Vec::new(),
+            default_est_shared: 3600,
+            default_est_exclusive: 3600,
+            max_slots_per_agent: 2,
+            max_queued_per_agent: 4,
+            max_exclusive_per_agent: 1,
+            heartbeat_timeout: 60,
+            light_timeout: 60,
+            light_rate_count: 20,
+            light_rate_window: 600,
+            copy_timeout: 1800,
+            copy_max: 2,
+            tombstone_keep: 3600,
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+impl QueueConfig {
+    /// Return the hard limit in seconds for est_s, with round-half-to-even grace.
+    pub fn hard_s(&self, est_s: i64) -> i64 {
+        let pct = ((est_s as f64) * self.grace_factor).round_ties_even() as i64;
+        est_s + pct.max(self.grace_min)
+    }
+}
+
+fn load_one_box(path: &Path) -> BoxConfig {
+    let name = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let (kv, mut problems) = parse_kv_file(path);
+
+    let mut transport = "ssh".to_string();
+    if let Some(v) = kv.get("transport") {
+        if VALID_TRANSPORTS.contains(&v.as_str()) {
+            transport = v.clone();
+        } else {
+            problems.push(format!("{name}: unknown transport '{v}'"));
+        }
+    }
+
+    let ssh = match kv.get("ssh").map(String::as_str) {
+        Some(v) if !v.is_empty() => v.to_string(),
+        _ => {
+            if transport == "ssh" {
+                problems.push(format!("{name}: ssh key is absent"));
+            }
+            name.clone()
+        }
+    };
+
+    let hosts = match kv.get("hosts") {
+        Some(v) => split_list(v),
+        None => {
+            if ssh == name {
+                vec![ssh.clone()]
+            } else {
+                vec![ssh.clone(), name.clone()]
+            }
+        }
+    };
+
+    let mut cls = name.clone();
+    if let Some(v) = kv.get("class").filter(|s| !s.is_empty()) {
+        if v.chars().any(char::is_whitespace) {
+            problems.push(format!("{name}: bad class value '{v}'"));
+        } else {
+            cls = v.clone();
+        }
+    }
+
+    let tags = kv.get("tags").map(|v| split_list(v)).unwrap_or_default();
+
+    let mut slots = 2usize;
+    if let Some(v) = kv.get("slots") {
+        match parse_int(v, 1) {
+            Ok(n) => slots = n as usize,
+            Err(_) => problems.push(format!("{name}: bad slots value '{v}'")),
+        }
+    }
+
+    let mut mode = "off".to_string();
+    if let Some(v) = kv.get("mode") {
+        if VALID_MODES.contains(&v.as_str()) {
+            mode = v.clone();
+        } else {
+            problems.push(format!("{name}: unknown mode '{v}'"));
+        }
+    }
+
+    let mut mode_until = None;
+    if let Some(v) = kv.get("mode_until").filter(|s| !s.is_empty()) {
+        match parse_iso(v) {
+            Ok(ts) => mode_until = Some(ts),
+            Err(_) => problems.push(format!("{name}: bad mode_until value '{v}'")),
+        }
+    }
+
+    let mode_note = kv.get("mode_note").cloned().unwrap_or_default();
+
+    let mut box_os = "linux".to_string();
+    if let Some(v) = kv.get("os") {
+        if VALID_OS.contains(&v.as_str()) {
+            box_os = v.clone();
+        } else {
+            problems.push(format!("{name}: unknown os '{v}'"));
+        }
+    }
+
+    let mut threads = None;
+    if let Some(v) = kv.get("threads").filter(|s| !s.is_empty()) {
+        match parse_int(v, 1) {
+            Ok(n) => threads = Some(n as usize),
+            Err(_) => problems.push(format!("{name}: bad threads value '{v}'")),
+        }
+    }
+
+    let perf_epoch = kv.get("perf_epoch").cloned().unwrap_or_default();
+
+    let mut light_max = 3usize;
+    if let Some(v) = kv.get("light_max") {
+        match parse_int(v, 0) {
+            Ok(n) => light_max = n as usize,
+            Err(_) => problems.push(format!("{name}: bad light_max value '{v}'")),
+        }
+    }
+
+    let mut light_rate_count = None;
+    let mut light_rate_window = None;
+    let mut light_rate_disabled = false;
+    if let Some(v) = kv.get("light_rate").filter(|s| !s.is_empty()) {
+        match parse_light_rate(v) {
+            Ok(None) => light_rate_disabled = true,
+            Ok(Some((c, w))) => {
+                light_rate_count = Some(c);
+                light_rate_window = Some(w);
+            }
+            Err(_) => problems.push(format!("{name}: bad light_rate value '{v}'")),
+        }
+    }
+
+    let mut max_est_shared = 43_200i64;
+    if let Some(v) = kv.get("max_est_shared") {
+        match parse_pos_duration(v, 1) {
+            Ok(s) => max_est_shared = s,
+            Err(_) => problems.push(format!("{name}: bad max_est_shared value '{v}'")),
+        }
+    }
+
+    let mut max_est_exclusive = 10_800i64;
+    if let Some(v) = kv.get("max_est_exclusive") {
+        match parse_pos_duration(v, 1) {
+            Ok(s) => max_est_exclusive = s,
+            Err(_) => problems.push(format!("{name}: bad max_est_exclusive value '{v}'")),
+        }
+    }
+
+    let mut max_slots_per_agent = None;
+    if let Some(v) = kv.get("max_slots_per_agent").filter(|s| !s.is_empty()) {
+        match parse_int(v, 1) {
+            Ok(n) => max_slots_per_agent = Some(n as usize),
+            Err(_) => problems.push(format!("{name}: bad max_slots_per_agent value '{v}'")),
+        }
+    }
+
+    let mut max_queued_per_agent = None;
+    if let Some(v) = kv.get("max_queued_per_agent").filter(|s| !s.is_empty()) {
+        match parse_int(v, 1) {
+            Ok(n) => max_queued_per_agent = Some(n as usize),
+            Err(_) => problems.push(format!("{name}: bad max_queued_per_agent value '{v}'")),
+        }
+    }
+
+    let mut max_exclusive_per_agent = None;
+    if let Some(v) = kv.get("max_exclusive_per_agent").filter(|s| !s.is_empty()) {
+        match parse_int(v, 1) {
+            Ok(n) => max_exclusive_per_agent = Some(n as usize),
+            Err(_) => problems.push(format!("{name}: bad max_exclusive_per_agent value '{v}'")),
+        }
+    }
+
+    let mut copy_tool = "rsync".to_string();
+    if let Some(v) = kv.get("copy_tool") {
+        if VALID_COPY_TOOLS.contains(&v.as_str()) {
+            copy_tool = v.clone();
+        } else {
+            problems.push(format!("{name}: unknown copy_tool '{v}'"));
+        }
+    }
+
+    let mut preserve_cwd = false;
+    if let Some(v) = kv.get("preserve_cwd").filter(|s| !s.is_empty()) {
+        match parse_bool(v) {
+            Ok(b) => preserve_cwd = b,
+            Err(_) => problems.push(format!("{name}: bad preserve_cwd value '{v}'")),
+        }
+    }
+
+    let mut cgroup_slice = String::new();
+    if let Some(v) = kv.get("cgroup_slice").filter(|s| !s.is_empty()) {
+        let raw_slice = v.trim();
+        if valid_slice_name(raw_slice) {
+            cgroup_slice = raw_slice.to_string();
+        } else {
+            problems.push(format!("{name}: bad cgroup_slice value '{raw_slice}'"));
+        }
+    }
+
+    let mut slot_cpus = Vec::new();
+    if let Some(v) = kv.get("slot_cpus").filter(|s| !s.is_empty()) {
+        let parts: Vec<String> = v.split(';').map(|s| s.trim().to_string()).collect();
+        if parts.is_empty() || parts.iter().any(|item| !valid_cpu_spec(item)) {
+            problems.push(format!("{name}: bad slot_cpus value '{v}'"));
+        } else {
+            slot_cpus = parts;
+        }
+    }
+
+    let mut slot_cpu_quota = String::new();
+    if let Some(v) = kv.get("slot_cpu_quota").filter(|s| !s.is_empty()) {
+        let raw_q = v.trim();
+        if valid_cpu_quota(raw_q) {
+            slot_cpu_quota = raw_q.to_string();
+        } else {
+            problems.push(format!("{name}: bad slot_cpu_quota value '{raw_q}'"));
+        }
+    }
+
+    let mut light_cpus = String::new();
+    if let Some(v) = kv.get("light_cpus").filter(|s| !s.is_empty()) {
+        let raw_lc = v.trim();
+        if valid_cpu_spec(raw_lc) {
+            light_cpus = raw_lc.to_string();
+        } else {
+            problems.push(format!("{name}: bad light_cpus value '{raw_lc}'"));
+        }
+    }
+
+    let mut light_cpu_quota = String::new();
+    if let Some(v) = kv.get("light_cpu_quota").filter(|s| !s.is_empty()) {
+        let raw_lq = v.trim();
+        if valid_cpu_quota(raw_lq) {
+            light_cpu_quota = raw_lq.to_string();
+        } else {
+            problems.push(format!("{name}: bad light_cpu_quota value '{raw_lq}'"));
+        }
+    }
+
+    const KNOWN_KEYS: &[&str] = &[
+        "ssh",
+        "hosts",
+        "class",
+        "tags",
+        "slots",
+        "mode",
+        "mode_until",
+        "mode_note",
+        "os",
+        "threads",
+        "perf_epoch",
+        "light_max",
+        "light_rate",
+        "max_est_shared",
+        "max_est_exclusive",
+        "max_slots_per_agent",
+        "max_queued_per_agent",
+        "max_exclusive_per_agent",
+        "transport",
+        "copy_tool",
+        "preserve_cwd",
+        "cgroup_slice",
+        "slot_cpus",
+        "slot_cpu_quota",
+        "light_cpus",
+        "light_cpu_quota",
+    ];
+
+    let mut extra = BTreeMap::new();
+    for (k, v) in kv {
+        if !KNOWN_KEYS.contains(&k.as_str()) {
+            extra.insert(k, v);
+        }
+    }
+
+    BoxConfig {
+        name,
+        ssh,
+        hosts,
+        cls,
+        tags,
+        slots,
+        mode,
+        mode_until,
+        mode_note,
+        os: box_os,
+        threads,
+        perf_epoch,
+        light_max,
+        light_rate_count,
+        light_rate_window,
+        light_rate_disabled,
+        max_est_shared,
+        max_est_exclusive,
+        max_slots_per_agent,
+        max_queued_per_agent,
+        max_exclusive_per_agent,
+        transport,
+        copy_tool,
+        preserve_cwd,
+        cgroup_slice,
+        slot_cpus,
+        slot_cpu_quota,
+        light_cpus,
+        light_cpu_quota,
+        path: Some(path.to_path_buf()),
+        problems,
+        extra,
+    }
+}
+
+/// Load all box config files from conf_dir, sorted by box name.
+pub fn load_boxes(conf_dir: &Path) -> BTreeMap<String, BoxConfig> {
+    let mut out = BTreeMap::new();
+    let Ok(entries) = fs::read_dir(conf_dir) else {
+        return out;
+    };
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if fname.ends_with(".conf") && fname != "queue.conf" {
+            paths.push(p);
+        }
+    }
+    paths.sort();
+    for path in paths {
+        let cfg = load_one_box(&path);
+        out.insert(cfg.name.clone(), cfg);
+    }
+    out
+}
+
+fn warn_queue(message: &str) {
+    eprintln!("box: queue.conf: {message}");
+}
+
+/// Load queue.conf from conf_dir, or return the default QueueConfig.
+pub fn load_queue_config(conf_dir: &Path) -> QueueConfig {
+    let path = conf_dir.join("queue.conf");
+    let mut cfg = QueueConfig::default();
+    if !path.is_file() {
+        return cfg;
+    }
+
+    let (kv, problems) = parse_kv_file(&path);
+    for problem in problems {
+        warn_queue(&problem);
+    }
+
+    if let Some(v) = kv.get("grace_factor") {
+        match parse_float(v, 0.0, false) {
+            Ok(f) => cfg.grace_factor = f,
+            Err(_) => warn_queue(&format!("bad grace_factor value '{v}'")),
+        }
+    }
+    if let Some(v) = kv.get("overrun_step") {
+        match parse_float(v, 0.0, true) {
+            Ok(f) => cfg.overrun_step = f,
+            Err(_) => warn_queue(&format!("bad overrun_step value '{v}'")),
+        }
+    }
+
+    type DurTarget = (&'static str, i64, fn(&mut QueueConfig, i64));
+    let dur_targets: [DurTarget; 10] = [
+        ("grace_min", 0, |c, x| c.grace_min = x),
+        ("freeze_window", 0, |c, x| c.freeze_window = x),
+        ("overrun_min", 1, |c, x| c.overrun_min = x),
+        ("stop_margin", 0, |c, x| c.stop_margin = x),
+        ("default_est_shared", 1, |c, x| c.default_est_shared = x),
+        ("default_est_exclusive", 1, |c, x| c.default_est_exclusive = x),
+        ("heartbeat_timeout", 1, |c, x| c.heartbeat_timeout = x),
+        ("light_timeout", 1, |c, x| c.light_timeout = x),
+        ("copy_timeout", 1, |c, x| c.copy_timeout = x),
+        ("tombstone_keep", 0, |c, x| c.tombstone_keep = x),
+    ];
+    for (key, min_val, setter) in dur_targets {
+        if let Some(v) = kv.get(key) {
+            match parse_pos_duration(v, min_val) {
+                Ok(sec) => setter(&mut cfg, sec),
+                Err(_) => warn_queue(&format!("bad {key} value '{v}'")),
+            }
+        }
+    }
+
+    type IntTarget = (&'static str, i64, fn(&mut QueueConfig, usize));
+    let int_targets: [IntTarget; 4] = [
+        ("max_slots_per_agent", 1, |c, x| c.max_slots_per_agent = x),
+        ("max_queued_per_agent", 1, |c, x| c.max_queued_per_agent = x),
+        ("max_exclusive_per_agent", 1, |c, x| c.max_exclusive_per_agent = x),
+        ("copy_max", 1, |c, x| c.copy_max = x),
+    ];
+    for (key, min_val, setter) in int_targets {
+        if let Some(v) = kv.get(key) {
+            match parse_int(v, min_val) {
+                Ok(n) => setter(&mut cfg, n as usize),
+                Err(_) => warn_queue(&format!("bad {key} value '{v}'")),
+            }
+        }
+    }
+
+    if let Some(v) = kv.get("require_est") {
+        if VALID_REQUIRE_EST.contains(&v.as_str()) {
+            cfg.require_est = v.clone();
+        } else {
+            warn_queue(&format!("unknown require_est value '{v}'"));
+        }
+    }
+
+    if let Some(v) = kv.get("local_guard") {
+        if VALID_LOCAL_GUARDS.contains(&v.as_str()) {
+            cfg.local_guard = v.clone();
+        } else {
+            warn_queue(&format!("unknown local_guard value '{v}'"));
+        }
+    }
+
+    if let Some(v) = kv.get("local_box").filter(|s| !s.is_empty()) {
+        if v.chars().any(char::is_whitespace) {
+            warn_queue(&format!("bad local_box value '{v}'"));
+        } else {
+            cfg.local_box = v.clone();
+        }
+    }
+
+    if let Some(v) = kv.get("owner_commands") {
+        cfg.owner_commands = split_list(v);
+    }
+
+    if let Some(v) = kv.get("local_guard_exempt") {
+        cfg.local_guard_exempt = split_list(v);
+    }
+
+    if let Some(v) = kv.get("local_guard_eval_exempt") {
+        cfg.local_guard_eval_exempt = split_list(v);
+    }
+
+    if let Some(v) = kv.get("light_rate") {
+        let parts: Vec<&str> = v.split('/').collect();
+        if parts.len() != 2 {
+            warn_queue(&format!("bad light_rate value '{v}'"));
+        } else {
+            match (parse_int(parts[0].trim(), 1), parse_pos_duration(parts[1], 1)) {
+                (Ok(count), Ok(win)) => {
+                    cfg.light_rate_count = count as usize;
+                    cfg.light_rate_window = win;
+                }
+                _ => warn_queue(&format!("bad light_rate value '{v}'")),
+            }
+        }
+    }
+
+    const KNOWN_QKEYS: &[&str] = &[
+        "grace_factor",
+        "grace_min",
+        "freeze_window",
+        "overrun_step",
+        "overrun_min",
+        "stop_margin",
+        "require_est",
+        "local_guard",
+        "local_box",
+        "owner_commands",
+        "local_guard_exempt",
+        "local_guard_eval_exempt",
+        "default_est_shared",
+        "default_est_exclusive",
+        "max_slots_per_agent",
+        "max_queued_per_agent",
+        "max_exclusive_per_agent",
+        "heartbeat_timeout",
+        "light_timeout",
+        "light_rate",
+        "copy_timeout",
+        "copy_max",
+        "tombstone_keep",
+    ];
+    for (k, v) in kv {
+        if !KNOWN_QKEYS.contains(&k.as_str()) {
+            cfg.extra.insert(k, v);
+        }
+    }
+
+    cfg
+}
+
+/// Map each host name, box name, and ssh value to its sorted box list.
+pub fn host_names(boxes: &BTreeMap<String, BoxConfig>) -> BTreeMap<String, Vec<String>> {
+    let mut map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (box_name, cfg) in boxes {
+        let mut names: BTreeSet<&str> = BTreeSet::new();
+        for h in &cfg.hosts {
+            names.insert(h.as_str());
+        }
+        names.insert(cfg.name.as_str());
+        if !cfg.ssh.is_empty() {
+            names.insert(cfg.ssh.as_str());
+        }
+        for host in names {
+            map.entry(host.to_string())
+                .or_default()
+                .insert(box_name.clone());
+        }
+    }
+    map.into_iter()
+        .map(|(k, v)| (k, v.into_iter().collect()))
+        .collect()
+}
+
+/// Return all config problems across boxes.
+pub fn check_boxes(boxes: &BTreeMap<String, BoxConfig>) -> Vec<String> {
+    let mut issues = Vec::new();
+    for (box_name, cfg) in boxes {
+        issues.extend(cfg.problems.iter().cloned());
+        if !cfg.ssh.is_empty() && !cfg.hosts.iter().any(|h| h == &cfg.ssh) {
+            issues.push(format!(
+                "{box_name}: ssh value '{}' is not in hosts",
+                cfg.ssh
+            ));
+        }
+        if !cfg.slot_cpus.is_empty() && cfg.slot_cpus.len() < cfg.slots {
+            issues.push(format!(
+                "{box_name}: slot_cpus has {} entries for {} slots",
+                cfg.slot_cpus.len(),
+                cfg.slots
+            ));
+        }
+    }
+    for (host, box_list) in host_names(boxes) {
+        if box_list.len() > 1 {
+            issues.push(format!(
+                "host name '{host}' is in more than one box: {}",
+                box_list.join(", ")
+            ));
+        }
+    }
+    issues
+}
+
+fn join_or(items: &[String]) -> String {
+    if items.len() == 1 {
+        return items[0].clone();
+    }
+    format!(
+        "{} or {}",
+        items[..items.len() - 1].join(", "),
+        items[items.len() - 1]
+    )
+}
+
+/// Resolve a box name or unique host alias to a canonical box name.
+pub fn resolve_box(name: &str, boxes: &BTreeMap<String, BoxConfig>) -> BoxResult<String> {
+    let mapping = host_names(boxes);
+    if let Some(matches) = mapping.get(name) {
+        if matches.len() == 1 {
+            return Ok(matches[0].clone());
+        }
+        return Err(BoxError::new(
+            EX_USAGE,
+            format!("'{name}' names more than one box: {}", matches.join(", ")),
+        ));
+    }
+
+    let cls_boxes: Vec<String> = boxes
+        .iter()
+        .filter(|(_, cfg)| cfg.cls == name)
+        .map(|(b, _)| b.clone())
+        .collect();
+    if !cls_boxes.is_empty() {
+        let choices = join_or(&cls_boxes);
+        return Err(BoxError::new(
+            EX_USAGE,
+            format!(
+                "'{name}' is not a box; use @{name} for any box of class {name}, or {choices}"
+            ),
+        ));
+    }
+
+    let known: Vec<&str> = boxes.keys().map(String::as_str).collect();
+    Err(BoxError::new(
+        EX_USAGE,
+        format!("unknown box '{name}' (known: {})", known.join(", ")),
+    ))
+}
+
+/// Return sorted box names that match target, without a mode check.
+pub fn candidates(target: &Target, boxes: &BTreeMap<String, BoxConfig>) -> Vec<String> {
+    let mut matched = Vec::new();
+    for (name, cfg) in boxes {
+        if let Some(ref allowed) = target.boxes {
+            if !allowed.iter().any(|b| b == name) {
+                continue;
+            }
+        }
+        if let Some(ref cls) = target.cls {
+            if &cfg.cls != cls {
+                continue;
+            }
+        }
+        if !target.tags.iter().all(|t| cfg.tags.iter().any(|ct| ct == t)) {
+            continue;
+        }
+        matched.push(name.clone());
+    }
+    matched
+}
+
+/// Return the refusal text for new work on boxes in drain mode.
+pub fn drain_message(names: &[String], boxes: &BTreeMap<String, BoxConfig>) -> String {
+    assert!(!names.is_empty(), "names must not be empty");
+    if names.len() == 1 {
+        let name = &names[0];
+        let note = boxes
+            .get(name)
+            .map(|b| b.mode_note.as_str())
+            .unwrap_or("");
+        if !note.is_empty() {
+            return format!(
+                "{name} is draining for maintenance ({note}); \
+                 it takes no new jobs; use a different box"
+            );
+        }
+        return format!(
+            "{name} is draining for maintenance; \
+             it takes no new jobs; use a different box"
+        );
+    }
+    let parts: Vec<String> = names
+        .iter()
+        .map(|name| {
+            let note = boxes
+                .get(name)
+                .map(|b| b.mode_note.as_str())
+                .unwrap_or("");
+            if note.is_empty() {
+                name.clone()
+            } else {
+                format!("{name} ({note})")
+            }
+        })
+        .collect();
+    format!(
+        "{} are draining for maintenance; \
+         they take no new jobs; use a different box",
+        parts.join(", ")
+    )
+}
+
+/// Return the refusal text when each candidate box of target is in drain mode.
+pub fn drain_refusal(target: &Target, boxes: &BTreeMap<String, BoxConfig>) -> Option<String> {
+    let cands = candidates(target, boxes);
+    if cands.is_empty() {
+        return None;
+    }
+    if cands.iter().any(|name| boxes[name].mode != "drain") {
+        return None;
+    }
+    Some(drain_message(&cands, boxes))
+}
+
+/// Resolve CLI target arguments into a validated Target.
+pub fn resolve_target(
+    positional: Option<&str>,
+    any_list: Option<&[String]>,
+    tags: &[String],
+    boxes: &BTreeMap<String, BoxConfig>,
+) -> BoxResult<Target> {
+    if positional.is_some() && any_list.is_some() {
+        return Err(BoxError::usage(
+            "cannot use both a positional target and --any",
+        ));
+    }
+    if tags.iter().any(|t| t.is_empty()) {
+        return Err(BoxError::usage("tag must not be empty"));
+    }
+    let clean_tags: Vec<String> = tags
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    if positional.is_none() && any_list.is_none() && clean_tags.is_empty() {
+        return Err(BoxError::usage(
+            "no target: give a box, @class, --any, or --tag",
+        ));
+    }
+
+    let target = if let Some(pos) = positional {
+        if let Some(cls_name) = pos.strip_prefix('@') {
+            let known_classes: BTreeSet<&str> =
+                boxes.values().map(|cfg| cfg.cls.as_str()).collect();
+            if cls_name.is_empty() || !known_classes.contains(cls_name) {
+                let known: Vec<&str> = known_classes.into_iter().collect();
+                return Err(BoxError::usage(format!(
+                    "unknown class '{cls_name}' (known: {})",
+                    known.join(", ")
+                )));
+            }
+            Target {
+                boxes: None,
+                cls: Some(cls_name.to_string()),
+                tags: clean_tags,
+                extra: serde_json::Map::new(),
+            }
+        } else {
+            let box_name = resolve_box(pos, boxes)?;
+            Target {
+                boxes: Some(vec![box_name]),
+                cls: None,
+                tags: clean_tags,
+                extra: serde_json::Map::new(),
+            }
+        }
+    } else if let Some(list) = any_list {
+        if list.is_empty() {
+            return Err(BoxError::usage("--any needs at least one box"));
+        }
+        let mut resolved = Vec::new();
+        for item in list {
+            let box_name = resolve_box(item, boxes)?;
+            if !resolved.iter().any(|b| b == &box_name) {
+                resolved.push(box_name);
+            }
+        }
+        Target {
+            boxes: Some(resolved),
+            cls: None,
+            tags: clean_tags,
+            extra: serde_json::Map::new(),
+        }
+    } else {
+        Target {
+            boxes: None,
+            cls: None,
+            tags: clean_tags,
+            extra: serde_json::Map::new(),
+        }
+    };
+
+    if candidates(&target, boxes).is_empty() {
+        return Err(BoxError::usage(format!(
+            "no box matches {}",
+            target.text()
+        )));
+    }
+    Ok(target)
+}
+
+/// Update or remove keys in <box>.conf atomically.
+pub fn set_box_keys(
+    conf_dir: &Path,
+    box_name: &str,
+    keys: &[(&str, Option<&str>)],
+) -> Result<(), String> {
+    for (k, v) in keys {
+        if let Some(val) = v {
+            if val.contains('\n') || val.contains('\r') {
+                return Err(format!("value for '{k}' must not contain a newline"));
+            }
+        }
+    }
+
+    let path = conf_dir.join(format!("{box_name}.conf"));
+    let mode = fs::metadata(&path)
+        .map_err(|e| format!("cannot stat {}: {e}", path.display()))?
+        .permissions()
+        .mode()
+        & 0o7777;
+    let raw_text = fs::read_to_string(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+
+    let key_map: HashMap<&str, Option<&str>> = keys.iter().copied().collect();
+    let mut handled: BTreeSet<String> = BTreeSet::new();
+    let mut out_lines: Vec<String> = Vec::new();
+
+    for raw_line in raw_text.lines() {
+        let stripped = raw_line.trim();
+        if stripped.is_empty() || stripped.starts_with('#') {
+            out_lines.push(raw_line.to_string());
+            continue;
+        }
+        let cleaned = strip_inline_comment(raw_line);
+        let Some((lhs, _)) = cleaned.split_once('=') else {
+            out_lines.push(raw_line.to_string());
+            continue;
+        };
+        let line_key = lhs.trim();
+        if let Some(new_val) = key_map.get(line_key) {
+            if !handled.contains(line_key) {
+                handled.insert(line_key.to_string());
+                if let Some(val) = new_val {
+                    out_lines.push(format!("{line_key}={val}"));
+                }
+                continue;
+            }
+        }
+        out_lines.push(raw_line.to_string());
+    }
+
+    for (key, val) in keys {
+        if !handled.contains(*key) {
+            if let Some(v) = val {
+                out_lines.push(format!("{key}={v}"));
+            }
+        }
+    }
+
+    let mut content = out_lines.join("\n");
+    if !out_lines.is_empty() {
+        content.push('\n');
+    }
+
+    let pid = std::process::id();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = conf_dir.join(format!(".{box_name}.conf.{pid}.{seq}.tmp"));
+
+    let write_res = (|| -> Result<(), String> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .map_err(|e| format!("cannot create {}: {e}", tmp_path.display()))?;
+        f.write_all(content.as_bytes())
+            .map_err(|e| format!("cannot write {}: {e}", tmp_path.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("cannot sync {}: {e}", tmp_path.display()))?;
+        drop(f);
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("cannot chmod {}: {e}", tmp_path.display()))?;
+        fs::rename(&tmp_path, &path)
+            .map_err(|e| format!("cannot rename to {}: {e}", path.display()))?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "boxq-test-config-{name}-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn test_hard_s_bankers_rounding() {
+        let q = QueueConfig::default();
+        assert_eq!(q.hard_s(1800), 2400); // 1800 + max(450, 600)
+        assert_eq!(q.hard_s(3600), 4500); // 3600 + max(900, 600)
+        assert_eq!(q.hard_s(5100), 6375); // 5100 + 1275
+        let q2 = QueueConfig {
+            grace_factor: 0.5,
+            grace_min: 0,
+            ..QueueConfig::default()
+        };
+        assert_eq!(q2.hard_s(5), 7); // 5 + round_ties_even(2.5)=2 -> 7
+        assert_eq!(q2.hard_s(7), 11); // 7 + round_ties_even(3.5)=4 -> 11
+    }
+
+    #[test]
+    fn test_load_local_box_and_check() {
+        let dir = temp_dir("workstation");
+        fs::write(
+            dir.join("workstation.conf"),
+            "ssh=workstation\n\
+             hosts=workstation localhost 127.0.0.1\n\
+             class=workstation\n\
+             transport=ssh\n\
+             mode=shared\n\
+             slots=4\n\
+             threads=32\n\
+             light_max=16\n\
+             light_rate=120/10m\n\
+             preserve_cwd=true\n\
+             cgroup_slice=box-local.slice\n\
+             slot_cpus=0-3,24-27;4-7,28-31;8-11,32-35;12-15,36-39\n\
+             slot_cpu_quota=800%\n\
+             light_cpu_quota=800%\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("queue.conf"),
+            "local_guard=enforce\nlocal_box=workstation\nowner_commands=box-admin\n\
+             local_guard_exempt=orchestrator-tasks\nlocal_guard_eval_exempt=orchestrator-pick\n",
+        )
+        .unwrap();
+
+        let boxes = load_boxes(&dir);
+        let qconf = load_queue_config(&dir);
+        assert!(check_boxes(&boxes).is_empty());
+        assert_eq!(qconf.local_guard, "enforce");
+        assert_eq!(qconf.local_box, "workstation");
+        assert_eq!(qconf.owner_commands, vec!["box-admin".to_string()]);
+        assert_eq!(
+            qconf.local_guard_exempt,
+            vec!["orchestrator-tasks".to_string()]
+        );
+        assert_eq!(
+            qconf.local_guard_eval_exempt,
+            vec!["orchestrator-pick".to_string()]
+        );
+        let host = &boxes["workstation"];
+        assert_eq!(host.effective_light_rate(&qconf), Some((120, 600)));
+        assert!(host.preserve_cwd);
+        assert_eq!(host.slot_cpus.len(), 4);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_resolve_and_set_box_keys() {
+        let dir = temp_dir("setkeys");
+        fs::write(
+            dir.join("worker-01.conf"),
+            "# comment\nssh=worker-01\nhosts=worker-01\nclass=worker\nmode=shared\nslots=2\n",
+        )
+        .unwrap();
+        let boxes = load_boxes(&dir);
+        assert_eq!(resolve_box("worker-01", &boxes).unwrap(), "worker-01");
+        let err = resolve_box("worker", &boxes).unwrap_err();
+        assert_eq!(err.code, EX_USAGE);
+        assert!(err.message.contains("use @worker"));
+
+        set_box_keys(
+            &dir,
+            "worker-01",
+            &[("mode", Some("hold")), ("mode_note", Some("BIOS"))],
+        )
+        .unwrap();
+        let boxes2 = load_boxes(&dir);
+        assert_eq!(boxes2["worker-01"].mode, "hold");
+        assert_eq!(boxes2["worker-01"].mode_note, "BIOS");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
