@@ -1,4 +1,0 @@
-#!/usr/bin/env bash
-# box-status: show the mode, slots, and queue of compute boxes. See docs/queue-design.md and `box-status --help`.
-here="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
-PYTHONPATH="${here}${PYTHONPATH:+:${PYTHONPATH}}" exec python3 -m boxq.cli box-status "$@"

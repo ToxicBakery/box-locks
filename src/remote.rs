@@ -26,7 +26,7 @@ pub fn check_detached(cmd: &str) -> BoxResult<()> {
 }
 
 /// Embedded POSIX/Bash 3.2+ and Bash 5 remote wrapper script.
-pub const WRAPPER_TEXT: &str = include_str!("../boxq/remote_wrap.sh");
+pub const WRAPPER_TEXT: &str = include_str!("remote_wrap.sh");
 
 /// Quote text for POSIX sh (exact parity with Python shlex.quote).
 pub fn shlex_quote(s: &str) -> String {

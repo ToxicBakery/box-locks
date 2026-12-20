@@ -16,22 +16,19 @@ files differ, this file is correct. Section numbers like "D3.5" refer to the des
 ## 2. Repository layout
 
 ```
-bin/          entry scripts: box-run box-cp box-status box-mode box-queue box-config
-boxq/         the Python package (stdlib only)
-hooks/        box-guard.sh (the PreToolUse hook)
+src/          native Rust implementation of the multicall boxq binary and embedded remote_wrap.sh
 config/       example box configs and queue.conf
+plugins/      hostpulse watcher plugin and deployment templates
 docs/         queue-design.md, queue-impl.md
-tests/        unittest tests; tests/fakebox/ helpers; test_hook.sh
-install.sh    the installer
-lib/            the legacy library (removed when the new entry scripts replace the old ones)
+scripts/      cross-platform release build script
+tests/        Rust integration tests, hook guard tests (test_hook.sh), and watcher plugin tests
 ```
 
 ## 3. Rules for the code
 
-- Python 3.12 or later (stdlib only) for the reference Python package, plus the native Rust
-  binary (`boxq`). Use `from __future__ import annotations`, type hints, and `dataclasses`.
-- Tests: `unittest`. Run all tests from the repository root with
-  `timeout 10m python3 -m unittest discover -s tests -t . -v`.
+- Native Rust multicall binary (`boxq`) for Linux and macOS.
+- Tests: run `cargo test`, `cargo clippy --all-targets -- -D warnings`, `bash tests/test_hook.sh`,
+  and `node --test tests/test_hostpulse_watcher.mjs`.
 - No test reads the real config or state, or connects to a box. Each test uses a temporary
   folder for `BOX_CONF_DIR` and `BOX_STATE_DIR`, and boxes with `transport=local`.
 - A test that needs `rsync` or `shellcheck` skips when the tool is not installed.
@@ -99,7 +96,7 @@ or when NAME is equal to the default name. Else exit 64.
 
 ## 7. The remote command
 
-- `boxq/remote_wrap.sh` is the wrapper (D4.3). Arguments: `HARD_S KILL_DELAY_S EOF_DELAY_S
+- `src/remote_wrap.sh` is the wrapper (D4.3), embedded into `boxq`. Arguments: `HARD_S KILL_DELAY_S EOF_DELAY_S
   CMD`. The times are real seconds and can have a fraction. `HARD_S` 0 means no limit.
 - The wrapper starts `bash -c "$CMD" </dev/null` in a new process group, so the command
   does not read the stdin of the wrapper. It reads its own stdin until end of file.
@@ -117,18 +114,19 @@ or when NAME is equal to the default name. Else exit 64.
 
 ## 8. Install
 
-- `install.sh [--dry-run] [--repo DIR] [--home DIR]`:
+- `boxq install [--dry-run] [--repo DIR] [--home DIR] [--bin PATH]`:
   1. Refuses while any legacy waiter lives (a `pending-exclusive` file with a live pid),
      or while any slot lock of any box is held (no job may run during the install).
   2. Makes a backup folder `~/.local/share/box-locks/backup-<YYYYmmdd-HHMMSS>/` with the old
-     scripts, `~/.local/lib/box-lock.sh`, the hook, and all `*.conf` files.
-  3. Makes links `~/.local/bin/<name>` -> `<repo>/bin/<name>` for the six commands, and
-     `~/.claude/hooks/box-guard.sh` -> `<repo>/hooks/box-guard.sh`.
+     scripts, `~/.local/lib/box-lock.sh`, the hook wrappers, and all `*.conf` files.
+  3. Installs `~/.local/bin/boxq`, symlinks `~/.local/bin/<name>` -> `~/.local/bin/boxq` for
+     the commands, and writes `~/.claude/hooks/box-guard.sh` and
+     `~/.gemini/config/hooks/box-guard-agy.sh` wrappers.
   4. Moves `~/.local/lib/box-lock.sh` into the backup.
   5. Adds the config keys of D9.1 that are missing (never changes `mode`, `slots`, `ssh`).
   6. Writes `queue.conf` from `config/queue.conf` if it does not exist.
   7. Prints each action. `--dry-run` prints the actions and changes nothing.
-- `install.sh --restore <backup folder>` puts the old files back.
+- `boxq install --restore <backup folder>` puts the old files back.
 
 ## 9. Defaults for the open questions
 

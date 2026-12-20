@@ -1,9 +1,19 @@
 #!/usr/bin/env bash
-# Test cases for hooks/box-guard.sh: expected exit code, then the command.
+# Test cases for boxq guard: expected exit code, then the command.
 set -u
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-hook="$script_dir/../hooks/box-guard.sh"
+repo_root="$(cd "$script_dir/.." && pwd)"
+if [ -n "${BOX_TEST_BIN:-}" ]; then
+    boxq_bin="$BOX_TEST_BIN"
+elif [ -x "$repo_root/target/release/boxq" ]; then
+    boxq_bin="$repo_root/target/release/boxq"
+elif [ -x "$repo_root/target/debug/boxq" ]; then
+    boxq_bin="$repo_root/target/debug/boxq"
+else
+    echo "FAIL: boxq binary is absent; run 'cargo build' or set BOX_TEST_BIN" >&2
+    exit 1
+fi
 
 tmp_root="$(mktemp -d)"
 trap 'rm -rf "$tmp_root"' EXIT
@@ -72,11 +82,7 @@ active_conf="$base_conf"
 run_hook() {
     local c="$1" payload
     payload="$(printf '{"tool_input":{"command":%s}}' "$(printf '%s' "$c" | jq -Rs .)")"
-    if [ -n "${BOX_TEST_BIN:-}" ]; then
-        BOX_CONF_DIR="$active_conf" "$BOX_TEST_BIN" guard <<< "$payload"
-    else
-        BOX_CONF_DIR="$active_conf" bash "$hook" <<< "$payload"
-    fi
+    BOX_CONF_DIR="$active_conf" "$boxq_bin" guard <<< "$payload"
 }
 
 t() {
@@ -221,7 +227,11 @@ now_ns() {
     ts="$(date +%s%N 2>/dev/null || true)"
     case "$ts" in
         *[!0-9]*|"")
-            python3 -c 'import time; print(time.monotonic_ns())'
+            if command -v perl >/dev/null 2>&1; then
+                perl -MTime::HiRes=time -e 'printf "%.0f\n", time() * 1000000000'
+            else
+                printf '%s000000000\n' "$(date +%s)"
+            fi
             ;;
         *)
             printf '%s\n' "$ts"
@@ -232,11 +242,7 @@ active_conf="$base_conf"
 bench_payload="$(printf '{"tool_input":{"command":%s}}' "$(printf '%s' 'cargo test -p myapp' | jq -Rs .)")"
 t_start="$(now_ns)"
 for ((i = 0; i < 20; i++)); do
-    if [ -n "${BOX_TEST_BIN:-}" ]; then
-        BOX_CONF_DIR="$active_conf" "$BOX_TEST_BIN" guard <<< "$bench_payload" >/dev/null 2>&1
-    else
-        BOX_CONF_DIR="$active_conf" bash "$hook" <<< "$bench_payload" >/dev/null 2>&1
-    fi
+    BOX_CONF_DIR="$active_conf" "$boxq_bin" guard <<< "$bench_payload" >/dev/null 2>&1
 done
 t_end="$(now_ns)"
 avg_ms=$(( (t_end - t_start) / 20 / 1000000 ))
@@ -249,15 +255,10 @@ else
 fi
 
 # Antigravity CLI (agy) PreToolUse wrapper tests.
-agy_hook="$script_dir/../hooks/box-guard-agy.sh"
 t_agy() {
     local want="$1" c="$2" payload out dec r
     payload="$(jq -n --arg cmd "$c" '{"toolCall":{"name":"run_command","args":{"CommandLine":$cmd}}}')"
-    if [ -n "${BOX_TEST_BIN:-}" ]; then
-        out="$(BOX_CONF_DIR="$active_conf" "$BOX_TEST_BIN" guard --agy <<< "$payload")"
-    else
-        out="$(BOX_CONF_DIR="$active_conf" bash "$agy_hook" <<< "$payload")"
-    fi
+    out="$(BOX_CONF_DIR="$active_conf" "$boxq_bin" guard --agy <<< "$payload")"
     dec="$(printf '%s' "$out" | jq -r '.decision // "allow"')"
     if [ "$dec" = "$want" ]; then
         r=ok

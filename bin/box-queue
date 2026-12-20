@@ -1,4 +1,0 @@
-#!/usr/bin/env bash
-# box-queue: show, test, or change the box queue. See docs/queue-design.md and `box-queue --help`.
-here="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
-PYTHONPATH="${here}${PYTHONPATH:+:${PYTHONPATH}}" exec python3 -m boxq.cli box-queue "$@"

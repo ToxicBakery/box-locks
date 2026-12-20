@@ -1,4 +1,0 @@
-#!/usr/bin/env bash
-# box-config: check or show box and queue config files. See docs/queue-design.md and `box-config --help`.
-here="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
-PYTHONPATH="${here}${PYTHONPATH:+:${PYTHONPATH}}" exec python3 -m boxq.cli box-config "$@"

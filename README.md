@@ -4,7 +4,6 @@
 It coordinates multiple agents and human users across Linux and macOS compute hosts without a daemon.
 
 The repository ships a native Rust multicall binary (`boxq`) for Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`).
-The original Python 3.12+ implementation stays in `boxq/` during the switch period.
 
 ## Goals
 
@@ -40,7 +39,7 @@ For class targets (`@worker`), `box-run` supports `--push LOCAL:REMOTE` before t
 ### Time Limits and History
 
 - **Hard limit**: Each queued job stops at `est + max(est * grace_factor, grace_min)` (default `est + max(25%, 10m)`).
-- **Embedded remote wrapper**: `boxq` embeds `boxq/remote_wrap.sh` (Bash 3.2+ on macOS and Bash 5 on Linux). The wrapper starts each command in a new process group. It sends `SIGTERM` and then `SIGKILL` at the hard limit or on stdin EOF.
+- **Embedded remote wrapper**: `boxq` embeds `src/remote_wrap.sh` (Bash 3.2+ on macOS and Bash 5 on Linux). The wrapper starts each command in a new process group. It sends `SIGTERM` and then `SIGKILL` at the hard limit or on stdin EOF.
 - **Run-time history**: Finished jobs append records to `history.jsonl`. `box-queue --history` shows `real/est` ratios, and `box-run` prints a hint when recent jobs for a label exceed `1.2x` their estimate.
 
 ### Owner Modes and Maintenance
@@ -156,13 +155,12 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-Run the Python parity suite, hook suite, and 5x concurrency gate against the Rust binary:
+Run the hook guard suite and the `hostpulse` watcher plugin tests:
 
 ```bash
 cargo build --release
 BOX_TEST_BIN="$PWD/target/release/boxq" bash tests/test_hook.sh
-BOX_TEST_BIN="$PWD/target/release/boxq" python3 -m unittest discover -s tests -t . -v
-BOX_TEST_BIN="$PWD/target/release/boxq" bash tests/run_gate.sh
+node --test tests/test_hostpulse_watcher.mjs
 ```
 
 ## Documentation

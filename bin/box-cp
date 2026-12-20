@@ -1,4 +1,0 @@
-#!/usr/bin/env bash
-# box-cp: copy files to or from a compute box with mode and lock checks. See docs/queue-design.md and `box-cp --help`.
-here="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
-PYTHONPATH="${here}${PYTHONPATH:+:${PYTHONPATH}}" exec python3 -m boxq.cli box-cp "$@"
