@@ -40,6 +40,12 @@ function fmtDurSec(sec) {
   return `${s}s`;
 }
 
+function fmtWaitMs(ms) {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return "0ms";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
 function fmtSlotRange(ids) {
   const sorted = [...ids].sort((a, b) => a - b);
   if (sorted.length === 0) return "slot ?";
@@ -156,6 +162,121 @@ function buildQueueTipRows(item, ctx) {
   }
   if (item.pinned) rows.push([null, "Target", "pinned"]);
   if (item.reason) rows.push([ctx.colors.warning, "Blocked", String(item.reason)]);
+  return rows;
+}
+
+function normalizeLight(data) {
+  const raw = data && typeof data.light === "object" && data.light ? data.light : null;
+  const active = Math.max(
+    0,
+    Number(raw && raw.active != null ? raw.active : data.light_running) || 0,
+  );
+  const max = Math.max(0, Number(raw && raw.max != null ? raw.max : data.light_max) || 0);
+  const recent = Math.max(0, Number(raw && raw.recent) || 0);
+  const rateLimit =
+    raw && typeof raw.rate_limit === "number" && raw.rate_limit > 0
+      ? Math.round(raw.rate_limit)
+      : null;
+  const rateWindowS =
+    raw && typeof raw.rate_window_s === "number" && raw.rate_window_s > 0
+      ? Math.round(raw.rate_window_s)
+      : null;
+  const timeoutS =
+    raw && typeof raw.timeout_s === "number" && raw.timeout_s > 0
+      ? Math.round(raw.timeout_s)
+      : null;
+  const statsWindowS =
+    raw && typeof raw.stats_window_s === "number" && raw.stats_window_s > 0
+      ? Math.round(raw.stats_window_s)
+      : 3600;
+  const agents = raw && Array.isArray(raw.agents) ? raw.agents.filter((a) => a && a.agent) : [];
+  const waited = Math.max(0, Number(raw && raw.waited) || 0);
+  const waitMaxMs = Math.max(0, Number(raw && raw.wait_max_ms) || 0);
+  const saturated = Math.max(0, Number(raw && raw.saturated) || 0);
+  const busyRefused = Math.max(0, Number(raw && raw.busy_refused) || 0);
+  const rateRefused = Math.max(0, Number(raw && raw.rate_refused) || 0);
+  const exclRefused = Math.max(0, Number(raw && raw.excl_refused) || 0);
+  const timeouts = Math.max(0, Number(raw && raw.timeouts) || 0);
+  const topAgentCount = agents.reduce((acc, a) => Math.max(acc, Number(a.count) || 0), 0);
+
+  return {
+    present: raw != null || max > 0 || active > 0,
+    active,
+    max,
+    recent,
+    rateLimit,
+    rateWindowS,
+    timeoutS,
+    statsWindowS,
+    agents,
+    topAgentCount,
+    waited,
+    waitMaxMs,
+    saturated,
+    busyRefused,
+    rateRefused,
+    exclRefused,
+    timeouts,
+  };
+}
+
+function buildLightTipRows(light, ctx) {
+  const now = typeof ctx.now === "number" ? ctx.now : Date.now();
+  const rows = [[ctx.colors.cpu, "Light slots", `${light.active} / ${light.max}`]];
+  if (light.timeoutS) {
+    rows.push([null, "Timeout limit", fmtDurSec(light.timeoutS)]);
+  }
+  if (light.rateLimit && light.rateWindowS) {
+    rows.push([
+      null,
+      "Rate limit",
+      `${light.rateLimit} / ${fmtDurSec(light.rateWindowS)} per agent`,
+    ]);
+    rows.push([null, `Total (${fmtDurSec(light.rateWindowS)})`, String(light.recent)]);
+  } else {
+    rows.push([null, "Rate limit", "disabled"]);
+  }
+
+  for (const a of light.agents) {
+    const cnt = Math.max(0, Number(a.count) || 0);
+    const pct = light.rateLimit ? Math.round((cnt / light.rateLimit) * 100) : null;
+    const color =
+      pct != null && pct >= 95
+        ? ctx.colors.critical
+        : pct != null && pct >= 75
+          ? ctx.colors.warning
+          : ctx.colors.cpu;
+    const lastText =
+      typeof a.last_ms === "number" && now >= a.last_ms
+        ? ` · ${ctx.fmt.ago(now - a.last_ms)} ago`
+        : "";
+    const val = light.rateLimit ? `${cnt}/${light.rateLimit} (${pct}%)${lastText}` : `${cnt}${lastText}`;
+    rows.push([color, String(a.agent), val]);
+  }
+
+  const win = fmtDurSec(light.statsWindowS);
+  if (light.rateRefused > 0) {
+    rows.push([ctx.colors.critical, `Rate refusals (${win})`, String(light.rateRefused)]);
+  }
+  if (light.busyRefused > 0) {
+    rows.push([ctx.colors.critical, `Busy refusals (${win})`, String(light.busyRefused)]);
+  }
+  if (light.timeouts > 0) {
+    rows.push([ctx.colors.critical, `Timeouts (${win})`, String(light.timeouts)]);
+  }
+  if (light.waited > 0) {
+    rows.push([
+      ctx.colors.warning,
+      `Slot waits (${win})`,
+      `${light.waited} (max ${fmtWaitMs(light.waitMaxMs)})`,
+    ]);
+  }
+  if (light.saturated > 0) {
+    rows.push([ctx.colors.warning, `Times full (${win})`, String(light.saturated)]);
+  }
+  if (light.exclRefused > 0) {
+    rows.push([null, `Exclusive blocks (${win})`, String(light.exclRefused)]);
+  }
   return rows;
 }
 
@@ -349,7 +470,92 @@ export function render(container, rawData, ctx) {
     root.append(el("div", "muted bl-idle", idleText));
   }
 
-  // 5. Upcoming queued requests on this box.
+  // 5. Light command concurrency, rate usage, and pressure signals.
+  const lightStats = normalizeLight(data);
+  if (lightStats.present) {
+    const lightBox = el("div", "bl-light-box");
+    const lightHead = el("div", "bl-light-head");
+    lightHead.append(el("span", "muted", "Light"));
+
+    const ratePct =
+      lightStats.rateLimit && lightStats.topAgentCount > 0
+        ? (lightStats.topAgentCount / lightStats.rateLimit) * 100
+        : 0;
+    const concPct = lightStats.max > 0 ? (lightStats.active / lightStats.max) * 100 : 0;
+    const utilPct = Math.max(ratePct, concPct);
+
+    if (lightStats.rateRefused > 0) {
+      lightHead.append(badge("rate limited", "critical"));
+    } else if (lightStats.busyRefused > 0) {
+      lightHead.append(badge("slots refused", "critical"));
+    } else if (lightStats.timeouts > 0) {
+      lightHead.append(badge("timeouts", "critical"));
+    } else if (
+      ratePct >= 80 ||
+      lightStats.waited > 0 ||
+      lightStats.saturated > 0 ||
+      (lightStats.max > 0 && lightStats.active >= lightStats.max)
+    ) {
+      lightHead.append(badge("high load", "warning"));
+    } else if (lightStats.active > 0) {
+      lightHead.append(badge(`${lightStats.active}/${lightStats.max} active`, "accent"));
+    }
+
+    const statParts = [`${lightStats.active}/${lightStats.max} slots`];
+    if (lightStats.rateWindowS) {
+      statParts.push(`${lightStats.recent} in ${fmtDurSec(lightStats.rateWindowS)}`);
+    } else {
+      statParts.push("rate off");
+    }
+    if (lightStats.rateLimit && lightStats.topAgentCount > 0) {
+      statParts.push(`peak ${lightStats.topAgentCount}/${lightStats.rateLimit}`);
+    }
+    lightHead.append(el("span", "muted bl-counts", statParts.join(" · ")));
+    lightBox.append(lightHead);
+
+    if (utilPct > 0) {
+      const mTone =
+        utilPct >= 95 || lightStats.rateRefused > 0 || lightStats.busyRefused > 0
+          ? "critical"
+          : utilPct >= 75 || lightStats.waited > 0 || lightStats.saturated > 0
+            ? "warning"
+            : "accent";
+      lightBox.append(meter(utilPct, mTone));
+    }
+
+    const alerts = [];
+    if (lightStats.rateRefused > 0) {
+      alerts.push(badge(`${lightStats.rateRefused} rate refused`, "critical"));
+    }
+    if (lightStats.busyRefused > 0) {
+      alerts.push(badge(`${lightStats.busyRefused} busy refused`, "critical"));
+    }
+    if (lightStats.timeouts > 0) {
+      const lbl = lightStats.timeouts === 1 ? "1 timeout" : `${lightStats.timeouts} timeouts`;
+      alerts.push(badge(lbl, "critical"));
+    }
+    if (lightStats.waited > 0) {
+      alerts.push(
+        badge(`${lightStats.waited} waited (max ${fmtWaitMs(lightStats.waitMaxMs)})`, "warning"),
+      );
+    }
+    if (lightStats.saturated > 0) {
+      alerts.push(badge(`${lightStats.saturated}x full`, "warning"));
+    }
+    if (lightStats.exclRefused > 0) {
+      alerts.push(badge(`${lightStats.exclRefused} excl blocked`, "muted"));
+    }
+    if (alerts.length > 0) {
+      const alertRow = el("div", "bl-light-alerts");
+      alertRow.append(...alerts);
+      lightBox.append(alertRow);
+    }
+
+    attachTip(lightBox, () => buildLightTipRows(lightStats, ctx), ctx);
+    root.append(lightBox);
+  }
+
+  // 6. Upcoming queued requests on this box.
   const nextQueue = Array.isArray(data.next_queue) ? data.next_queue : [];
   if (nextQueue.length > 0) {
     const qBox = el("div", "bl-queue-box");

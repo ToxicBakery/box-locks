@@ -466,6 +466,12 @@ fn filter_snapshot(snap: &Snapshot, target_boxes: &[String]) -> Snapshot {
         plan: snap.plan.clone(),
         slots: filtered_slots,
         light: filtered_light,
+        light_stats: snap
+            .light_stats
+            .iter()
+            .filter(|(k, _)| target_set.contains(k.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
         copies: filtered_copies,
     }
 }
@@ -783,6 +789,7 @@ fn main_queue_inner(argv: &[String], env: &HashMap<String, String>) -> BoxResult
             plan,
             slots: BTreeMap::new(),
             light: BTreeMap::new(),
+            light_stats: BTreeMap::new(),
             copies: BTreeMap::new(),
         };
         if args.as_json {

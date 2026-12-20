@@ -115,12 +115,29 @@
   font-size: 12px;
 }
 
-.bl-queue-box {
+.bl-queue-box,
+.bl-light-box {
   display: flex;
   flex-direction: column;
   gap: 4px;
   padding-top: 6px;
   border-top: 1px dashed var(--border);
+}
+
+.bl-light-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  min-width: 0;
+}
+
+.bl-light-alerts {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
 }
 
 .bl-queue-title {

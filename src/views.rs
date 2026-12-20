@@ -9,6 +9,7 @@ use crate::cleanup::{box_dir, cleanup, collect_running, filter_live_state, slot_
 use crate::clock::{hhmm, iso, real_now, Clock};
 use crate::config::{self, BoxConfig, QueueConfig};
 use crate::duration::format_duration;
+use crate::light::{self, BoxLightStats};
 use crate::liveness::{lock_busy, read_slot_info, slot_busy};
 use crate::model::{Plan, PlanEntry, QueueState, Request, RunningJob, Target};
 use crate::schedule;
@@ -47,6 +48,7 @@ pub struct Snapshot {
     pub plan: Plan,
     pub slots: BTreeMap<String, Vec<SlotView>>,
     pub light: BTreeMap<String, usize>,
+    pub light_stats: BTreeMap<String, BoxLightStats>,
     pub copies: BTreeMap<String, usize>,
 }
 
@@ -92,6 +94,7 @@ fn overrun_text(job: &RunningJob, now: f64) -> String {
 struct BoxRuntime {
     slots: BTreeMap<String, Vec<SlotView>>,
     light: BTreeMap<String, usize>,
+    light_stats: BTreeMap<String, BoxLightStats>,
     copies: BTreeMap<String, usize>,
 }
 
@@ -99,6 +102,7 @@ fn read_box_runtime(
     boxes: &BTreeMap<String, BoxConfig>,
     state_dir: &Path,
     qconf: &QueueConfig,
+    now: f64,
 ) -> BoxRuntime {
     let mut slots: BTreeMap<String, Vec<SlotView>> = BTreeMap::new();
     let mut light: BTreeMap<String, usize> = BTreeMap::new();
@@ -129,9 +133,12 @@ fn read_box_runtime(
         copies.insert(box_name.clone(), copy_cnt);
     }
 
+    let light_stats = light::read_light_stats(state_dir, boxes, qconf, now);
+
     BoxRuntime {
         slots,
         light,
+        light_stats,
         copies,
     }
 }
@@ -161,7 +168,7 @@ pub fn take_snapshot(conf_dir: &Path, state_dir: &Path, clock: &Clock) -> Result
 
     locked.save(&state)?;
 
-    let runtime = read_box_runtime(&boxes, state_dir, &qconf);
+    let runtime = read_box_runtime(&boxes, state_dir, &qconf, now);
 
     Ok(Snapshot {
         now,
@@ -172,6 +179,7 @@ pub fn take_snapshot(conf_dir: &Path, state_dir: &Path, clock: &Clock) -> Result
         plan,
         slots: runtime.slots,
         light: runtime.light,
+        light_stats: runtime.light_stats,
         copies: runtime.copies,
     })
 }
@@ -195,7 +203,7 @@ pub fn take_readonly_snapshot(
     let running = collect_running(&state, &boxes, state_dir, now, &qconf);
     let waiting = state.waiting();
     let plan = schedule::full_plan(now, &boxes, &running, &waiting, &qconf);
-    let runtime = read_box_runtime(&boxes, state_dir, &qconf);
+    let runtime = read_box_runtime(&boxes, state_dir, &qconf, now);
 
     Ok(Snapshot {
         now,
@@ -206,6 +214,7 @@ pub fn take_readonly_snapshot(
         plan,
         slots: runtime.slots,
         light: runtime.light,
+        light_stats: runtime.light_stats,
         copies: runtime.copies,
     })
 }

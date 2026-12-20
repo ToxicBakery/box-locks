@@ -283,3 +283,63 @@ test("renders overrun, drain notice, stale warning, and fallback meter safely", 
   );
   assert.equal(findAll(c2, (n) => n.className === "meter").length, 1);
 });
+
+test("renders light command stats, pressure badges, and per-agent tooltip", () => {
+  const container = new FakeNode("div");
+  const { ctx, tipCalls } = makeCtx();
+  const now = ctx.now;
+  plugin.render(
+    container,
+    {
+      v: 1,
+      box: "workstation",
+      class: "workstation",
+      mode: "shared",
+      exclusive: false,
+      slots_total: 4,
+      slots_used: 0,
+      slots_free: 4,
+      light_running: 1,
+      light_max: 4,
+      light: {
+        active: 1,
+        max: 4,
+        timeout_s: 60,
+        recent: 34,
+        rate_limit: 20,
+        rate_window_s: 600,
+        stats_window_s: 3600,
+        agents: [
+          { agent: "agent-1", count: 20, last_ms: now - 5_000 },
+          { agent: "agent-2", count: 14, last_ms: now - 30_000 },
+        ],
+        waited: 3,
+        wait_max_ms: 1800,
+        saturated: 2,
+        rate_refused: 4,
+        timeouts: 1,
+      },
+      slots: [1, 2, 3, 4].map((id) => ({ id, state: "free" })),
+      updated_ms: now,
+    },
+    ctx,
+  );
+
+  const text = collectText(container);
+  assert.match(text, /Light/);
+  assert.match(text, /rate limited/);
+  assert.match(text, /1\/4 slots · 34 in 10m · peak 20\/20/);
+  assert.match(text, /4 rate refused/);
+  assert.match(text, /1 timeout/);
+  assert.match(text, /3 waited \(max 1\.8s\)/);
+  assert.match(text, /2x full/);
+
+  const lightBoxes = findAll(container, (n) => n.className === "bl-light-box");
+  assert.equal(lightBoxes.length, 1);
+  lightBoxes[0].dispatch("mousemove", { clientX: 50, clientY: 60 });
+  assert.equal(tipCalls.length, 1);
+  const rows = tipCalls[0].rows;
+  assert.ok(rows.some((r) => r[1] === "agent-1" && r[2].includes("20/20 (100%)")));
+  assert.ok(rows.some((r) => r[1] === "Rate refusals (1h)" && r[2] === "4"));
+  assert.ok(rows.some((r) => r[1] === "Slot waits (1h)" && r[2].includes("1.8s")));
+});

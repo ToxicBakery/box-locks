@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value};
 
 use crate::config::{BoxConfig, QueueConfig};
+use crate::light::{BoxLightStats, LIGHT_STATS_WINDOW_S};
 use crate::model::{PlanEntry, Request, RunningJob};
 use crate::remote::shlex_quote;
 use crate::schedule;
@@ -150,6 +151,95 @@ fn build_queue_entry(req: &Request, entry: &PlanEntry) -> Value {
     Value::Object(obj)
 }
 
+fn build_light_object(
+    box_cfg: &BoxConfig,
+    qconf: &QueueConfig,
+    light_running: usize,
+    stats: Option<&BoxLightStats>,
+) -> Value {
+    let mut obj = Map::new();
+    obj.insert("active".to_string(), Value::from(light_running as u64));
+    obj.insert("max".to_string(), Value::from(box_cfg.light_max as u64));
+    obj.insert("timeout_s".to_string(), Value::from(qconf.light_timeout));
+
+    let (recent, rate_limit, rate_window_s) = match stats {
+        Some(st) => (st.recent, st.rate_limit, st.rate_window_s),
+        None => match box_cfg.effective_light_rate(qconf) {
+            Some((c, w)) => (0, Some(c), Some(w)),
+            None => (0, None, None),
+        },
+    };
+    obj.insert("recent".to_string(), Value::from(recent as u64));
+    if let (Some(limit), Some(win_s)) = (rate_limit, rate_window_s) {
+        obj.insert("rate_limit".to_string(), Value::from(limit as u64));
+        obj.insert("rate_window_s".to_string(), Value::from(win_s));
+    }
+
+    if let Some(st) = stats {
+        if !st.agents.is_empty() {
+            let agents_json: Vec<Value> = st
+                .agents
+                .iter()
+                .map(|a| {
+                    let mut am = Map::new();
+                    am.insert("agent".to_string(), Value::String(a.agent.clone()));
+                    am.insert("count".to_string(), Value::from(a.count as u64));
+                    am.insert("last_ms".to_string(), Value::from(sec_to_ms(a.last_ts)));
+                    Value::Object(am)
+                })
+                .collect();
+            obj.insert("agents".to_string(), Value::Array(agents_json));
+        }
+
+        let has_pressure = st.waited > 0
+            || st.saturated > 0
+            || st.busy_refused > 0
+            || st.rate_refused > 0
+            || st.excl_refused > 0
+            || st.timeouts > 0;
+        if has_pressure {
+            obj.insert(
+                "stats_window_s".to_string(),
+                Value::from(if st.stats_window_s > 0 {
+                    st.stats_window_s
+                } else {
+                    LIGHT_STATS_WINDOW_S
+                }),
+            );
+            if st.waited > 0 {
+                obj.insert("waited".to_string(), Value::from(st.waited as u64));
+                obj.insert("wait_max_ms".to_string(), Value::from(st.wait_max_ms));
+            }
+            if st.saturated > 0 {
+                obj.insert("saturated".to_string(), Value::from(st.saturated as u64));
+            }
+            if st.busy_refused > 0 {
+                obj.insert(
+                    "busy_refused".to_string(),
+                    Value::from(st.busy_refused as u64),
+                );
+            }
+            if st.rate_refused > 0 {
+                obj.insert(
+                    "rate_refused".to_string(),
+                    Value::from(st.rate_refused as u64),
+                );
+            }
+            if st.excl_refused > 0 {
+                obj.insert(
+                    "excl_refused".to_string(),
+                    Value::from(st.excl_refused as u64),
+                );
+            }
+            if st.timeouts > 0 {
+                obj.insert("timeouts".to_string(), Value::from(st.timeouts as u64));
+            }
+        }
+    }
+
+    Value::Object(obj)
+}
+
 /// Build the hostpulse plugin JSON object for one configured box.
 pub fn build_box_payload(snap: &Snapshot, box_name: &str) -> Option<Value> {
     let box_cfg = snap.boxes.get(box_name)?;
@@ -273,6 +363,15 @@ pub fn build_box_payload(snap: &Snapshot, box_name: &str) -> Option<Value> {
     );
     out.insert("light_max".to_string(), Value::from(box_cfg.light_max as u64));
     out.insert(
+        "light".to_string(),
+        build_light_object(
+            box_cfg,
+            &snap.qconf,
+            light_running,
+            snap.light_stats.get(box_name),
+        ),
+    );
+    out.insert(
         "copies_running".to_string(),
         Value::from(copies_running as u64),
     );
@@ -305,6 +404,13 @@ pub fn fit_payload(mut val: Value) -> Value {
 
     if let Some(obj) = val.as_object_mut() {
         obj.remove("next_queue");
+    }
+    if fits(&val) {
+        return val;
+    }
+
+    if let Some(Value::Object(light_obj)) = val.as_object_mut().and_then(|o| o.get_mut("light")) {
+        light_obj.remove("agents");
     }
     if fits(&val) {
         return val;
@@ -656,6 +762,7 @@ mod tests {
             plan,
             slots,
             light: BTreeMap::from([("workstation".to_string(), 2)]),
+            light_stats: BTreeMap::new(),
             copies: BTreeMap::from([("workstation".to_string(), 1)]),
         }
     }

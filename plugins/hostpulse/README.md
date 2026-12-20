@@ -133,6 +133,7 @@ Each file holds one compact UTF-8 JSON object (maximum 4096 bytes):
 | `jobs_running` | integer | Active queued or foreign job count |
 | `light_running` | integer | Active `--light` command count |
 | `light_max` | integer | Configured light slot cap |
+| `light` | object | Light command concurrency, rate-window counts, top agents, and 1 h pressure counters (`waited`, `wait_max_ms`, `saturated`, `busy_refused`, `rate_refused`, `excl_refused`, `timeouts`) |
 | `copies_running` | integer | Active `box-cp` count |
 | `queued` | integer | Queued requests placed on this box |
 | `queued_exclusive` | integer | Optional count of queued exclusive requests on this box |

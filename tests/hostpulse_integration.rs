@@ -361,3 +361,51 @@ fn test_hostpulse_push_local_remote_dry_run_and_partial_failure() {
     let watch = run_boxq(&["hostpulse", "watch", "workstation", "--once"], &envs);
     assert!(watch.status.success());
 }
+
+#[test]
+fn test_hostpulse_light_stats_rate_limit_and_saturation() {
+    let tmp = TestDir::new("light-stats");
+    let conf = tmp.path.join("conf");
+    let state = tmp.path.join("state");
+    fs::create_dir_all(&conf).unwrap();
+    fs::create_dir_all(&state).unwrap();
+
+    fs::write(conf.join("queue.conf"), "local_box=workstation\n").unwrap();
+    fs::write(
+        conf.join("workstation.conf"),
+        "transport=local\nhosts=workstation\nclass=workstation\nslots=2\nmode=shared\n\
+         light_max=1\nlight_rate=2/10m\n",
+    )
+    .unwrap();
+
+    let conf_s = conf.to_string_lossy().to_string();
+    let state_s = state.to_string_lossy().to_string();
+    let envs = [
+        ("BOX_CONF_DIR", conf_s.as_str()),
+        ("BOX_STATE_DIR", state_s.as_str()),
+        ("BOX_AGENT", "agent-1"),
+    ];
+
+    // Two light commands succeed and hit light_max=1 saturation twice.
+    assert!(run_boxq(&["run", "workstation", "--light", "--", "true"], &envs).status.success());
+    assert!(run_boxq(&["run", "workstation", "--light", "--", "true"], &envs).status.success());
+    // Third light command hits light_rate=2/10m refusal.
+    let third = run_boxq(&["run", "workstation", "--light", "--", "true"], &envs);
+    assert_eq!(third.status.code(), Some(75));
+
+    let dump = run_boxq(&["hostpulse", "dump", "workstation"], &envs);
+    assert!(dump.status.success());
+    let val: Value = serde_json::from_slice(&dump.stdout).unwrap();
+    let light = &val["light"];
+    assert_eq!(light["active"], 0);
+    assert_eq!(light["max"], 1);
+    assert_eq!(light["recent"], 2);
+    assert_eq!(light["rate_limit"], 2);
+    assert_eq!(light["rate_window_s"], 600);
+    assert_eq!(light["rate_refused"], 1);
+    assert_eq!(light["saturated"], 2);
+    let agents = light["agents"].as_array().unwrap();
+    assert_eq!(agents.len(), 1);
+    assert_eq!(agents[0]["agent"], "agent-1");
+    assert_eq!(agents[0]["count"], 2);
+}
