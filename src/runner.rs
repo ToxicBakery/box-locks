@@ -299,6 +299,7 @@ pub fn submit(
     v: &Validated,
     args: &RunArgs,
     agent: &str,
+    project: &str,
     clock: &Clock,
     pid: i32,
     pid_start: u64,
@@ -406,6 +407,7 @@ pub fn submit(
         id: req_id,
         seq,
         agent: agent.to_string(),
+        project: project.to_string(),
         label: args.label.clone(),
         kind: v.kind.clone(),
         slots,
@@ -498,6 +500,7 @@ fn slot_info_entries(req: &Request, box_cfg: &BoxConfig, now: f64) -> Vec<(&'sta
         ("id", req.id.clone()),
         ("seq", req.seq.to_string()),
         ("agent", req.agent.clone()),
+        ("project", req.project.clone()),
         ("kind", req.kind.clone()),
         ("label", req.label.clone()),
         ("box", box_cfg.name.clone()),
@@ -1338,6 +1341,7 @@ pub fn finish(
         m.insert("id".to_string(), Value::String(req.id.clone()));
         m.insert("seq".to_string(), Value::from(req.seq));
         m.insert("agent".to_string(), Value::String(req.agent.clone()));
+        m.insert("project".to_string(), Value::String(req.project.clone()));
         m.insert("label".to_string(), Value::String(req.label.clone()));
         m.insert("kind".to_string(), Value::String(req.kind.clone()));
         m.insert(

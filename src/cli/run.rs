@@ -14,6 +14,7 @@ use crate::light;
 use crate::liveness;
 use crate::model::RunArgs;
 use crate::platform::SignalGuard;
+use crate::project;
 use crate::runner::{self, Waiter};
 use crate::store::QueueStore;
 
@@ -23,6 +24,7 @@ const VALUE_OPTIONS: &[&str] = &[
     "--tag",
     "--est",
     "--wait",
+    "--project",
     "--label",
     "--prefer",
     "--settle",
@@ -54,6 +56,7 @@ Options:
                        A bare number is seconds. Use inf for no limit.
   --exclusive          Take all slots on the box.
   --light              Run a short check on one box (no slot, 60s hard limit).
+  --project NAME       Project name for slot status (default: BOX_PROJECT, git, or cwd).
   --label TEXT         Short job name for status and history.
   --allow-io           Let light jobs and copies run during an exclusive job.
   --settle DUR         Require an idle box for DUR before the job starts.
@@ -89,6 +92,7 @@ pub fn parse_run_args(argv: &[String]) -> BoxResult<RunArgs> {
     let mut seen_light = false;
     let mut est_text: Option<String> = None;
     let mut wait_text: Option<String> = None;
+    let mut project: Option<String> = None;
     let mut label = String::new();
     let mut prefer: Option<String> = None;
     let mut allow_io = false;
@@ -163,6 +167,7 @@ pub fn parse_run_args(argv: &[String]) -> BoxResult<RunArgs> {
                 "--tag" => tags.push(val.to_string()),
                 "--est" => est_text = Some(val.to_string()),
                 "--wait" => wait_text = Some(val.to_string()),
+                "--project" => project = Some(val.to_string()),
                 "--label" => label = val.to_string(),
                 "--prefer" => prefer = Some(val.to_string()),
                 "--settle" => settle_text = Some(val.to_string()),
@@ -229,6 +234,7 @@ pub fn parse_run_args(argv: &[String]) -> BoxResult<RunArgs> {
         kind,
         est_text,
         wait_text,
+        project,
         label,
         prefer,
         allow_io,
@@ -310,12 +316,20 @@ fn run_inner(argv: &[String], env: &HashMap<String, String>) -> BoxResult<i32> {
     }
 
     let pid_start = liveness::pid_start(pid, None).unwrap_or(0);
+    let caller_cwd = std::env::current_dir().ok();
     let cwd = match &args.cwd {
         Some(c) => c.clone(),
-        None => std::env::current_dir()
+        None => caller_cwd
+            .as_ref()
             .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|_| ".".to_string()),
+            .unwrap_or_else(|| ".".to_string()),
     };
+    let project_name = project::resolve_project(
+        args.project.as_deref(),
+        env,
+        caller_cwd.as_deref(),
+        args.cwd.as_deref().map(Path::new),
+    )?;
     let store = QueueStore::new(&sdir);
     let req = runner::submit(
         &store,
@@ -324,6 +338,7 @@ fn run_inner(argv: &[String], env: &HashMap<String, String>) -> BoxResult<i32> {
         &validated,
         &args,
         &agent,
+        &project_name,
         &clock,
         pid,
         pid_start,

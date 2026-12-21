@@ -6,6 +6,16 @@ export const title = "Box Locks";
 export const order = 10;
 
 const STALE_AFTER_MS = 120_000;
+const PROJECT_MAX_CHARS = 8;
+
+function fmtProject(name) {
+  if (typeof name !== "string") return "";
+  const trimmed = name.trim();
+  if (!trimmed) return "";
+  const chars = Array.from(trimmed);
+  if (chars.length <= PROJECT_MAX_CHARS) return trimmed;
+  return `${chars.slice(0, PROJECT_MAX_CHARS - 1).join("")}…`;
+}
 
 function modePresentation(data) {
   const mode = typeof data.mode === "string" && data.mode ? data.mode : "unknown";
@@ -117,6 +127,7 @@ function buildSlotTipRows(ids, slot, data, ctx) {
   const kindText = typeof slot.kind === "string" && slot.kind ? slot.kind : "busy";
   const rows = [[dotColor, slotLabel, slot.job ? `${slot.job} (${kindText})` : kindText]];
 
+  if (slot.project) rows.push([null, "Project", String(slot.project)]);
   if (slot.agent) rows.push([null, "Agent", String(slot.agent)]);
   if (slot.label) rows.push([null, "Label", String(slot.label)]);
   if (typeof slot.started_ms === "number") {
@@ -149,6 +160,7 @@ function buildQueueTipRows(item, ctx) {
   const isExcl = item.kind === "exclusive";
   const color = isExcl ? ctx.colors.warning : ctx.colors.cpu;
   const rows = [[color, String(item.id || "queued"), String(item.kind || "shared")]];
+  if (item.project) rows.push([null, "Project", String(item.project)]);
   if (item.agent) rows.push([null, "Agent", String(item.agent)]);
   if (item.label) rows.push([null, "Label", String(item.label)]);
   if (typeof item.est_s === "number" && item.est_s > 0) {
@@ -446,7 +458,10 @@ export function render(container, rawData, ctx) {
         ),
       );
 
-      const labelParts = [s.job, s.label || s.agent].filter(Boolean);
+      const proj = fmtProject(s.project);
+      const primary = proj || s.job;
+      const detail = s.label || (!proj ? s.agent : "");
+      const labelParts = [primary, detail].filter(Boolean);
       const text = labelParts.length > 0 ? labelParts.join(" · ") : "active job";
       row.append(el("span", "bl-job-text", text));
 
@@ -569,7 +584,8 @@ export function render(container, rawData, ctx) {
     for (const item of nextQueue) {
       if (!item || typeof item !== "object") continue;
       const row = el("div", "bl-queue-row");
-      row.append(el("span", "hp-mono muted", String(item.id || "?")));
+      const qProj = fmtProject(item.project);
+      row.append(el("span", "hp-mono muted", qProj || String(item.id || "?")));
       row.append(
         badge(
           String(item.kind || "shared"),
@@ -577,7 +593,9 @@ export function render(container, rawData, ctx) {
         ),
       );
 
-      const desc = [item.label || item.agent, fmtDurSec(item.est_s)].filter(Boolean).join(" · ");
+      const desc = [item.label || (!qProj ? item.agent : ""), fmtDurSec(item.est_s)]
+        .filter(Boolean)
+        .join(" · ");
       row.append(el("span", "bl-queue-text muted", desc));
 
       const etaText =

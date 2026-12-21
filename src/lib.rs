@@ -15,6 +15,7 @@ pub mod light;
 pub mod liveness;
 pub mod model;
 pub mod platform;
+pub mod project;
 pub mod remote;
 pub mod runner;
 pub mod schedule;

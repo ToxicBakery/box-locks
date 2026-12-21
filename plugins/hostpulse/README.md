@@ -137,6 +137,6 @@ Each file holds one compact UTF-8 JSON object (maximum 4096 bytes):
 | `copies_running` | integer | Active `box-cp` count |
 | `queued` | integer | Queued requests placed on this box |
 | `queued_exclusive` | integer | Optional count of queued exclusive requests on this box |
-| `slots` | object[] | Per-slot entries (`id`, `state`, `kind`, `job`, `agent`, `label`, `started_ms`, `est_s`, `ends_ms`, `overrun`, `approx`, `foreign`) |
-| `next_queue` | object[] | Up to 5 next queued entries on this box |
+| `slots` | object[] | Per-slot entries (`id`, `state`, `kind`, `job`, `project`, `agent`, `label`, `started_ms`, `est_s`, `ends_ms`, `overrun`, `approx`, `foreign`) |
+| `next_queue` | object[] | Up to 5 next queued entries on this box (`id`, `kind`, `est_s`, `project`, `agent`, `label`, `pinned`, `eta_ms`, `approx`, `reason`) |
 | `updated_ms` | integer | Snapshot timestamp in epoch milliseconds |

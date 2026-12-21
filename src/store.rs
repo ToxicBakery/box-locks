@@ -15,6 +15,7 @@ use crate::history::History;
 use crate::liveness::{read_slot_info, slot_busy};
 use crate::model::{QueueState, Request, Target};
 use crate::platform::{fsync_dir, FileLock};
+use crate::project;
 
 const DEFAULT_EST_S: i64 = 3600;
 const DEFAULT_GRACE_FACTOR: f64 = 0.25;
@@ -180,6 +181,8 @@ fn build_running_request(
         .and_then(|s| s.trim().parse::<u64>().ok())
         .unwrap_or(0);
     let cwd = info.get("cwd").cloned().unwrap_or_default();
+    let raw_proj = info.get("project").map(String::as_str).unwrap_or("");
+    let project = project::effective_project(raw_proj, &cwd);
     let cmd = info.get("cmd").cloned().unwrap_or_default();
     let started = parse_start_time(&info, now);
 
@@ -187,6 +190,7 @@ fn build_running_request(
         id: req_id.to_string(),
         seq,
         agent,
+        project,
         label,
         kind,
         slots: slot_count,

@@ -51,6 +51,7 @@ fn run_bin(
     let mut cmd = Command::new(exe);
     cmd.args(args);
     cmd.env_remove("BOX_AGENT")
+        .env_remove("BOX_PROJECT")
         .env_remove("BOX_CONF_DIR")
         .env_remove("BOX_STATE_DIR")
         .env_remove("BOX_HOME")

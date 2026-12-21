@@ -193,6 +193,7 @@ pub struct Request {
     pub id: String,
     pub seq: i64,
     pub agent: String,
+    pub project: String,
     pub label: String,
     pub kind: String,
     pub slots: usize,
@@ -225,6 +226,7 @@ const REQUEST_KEYS: &[&str] = &[
     "id",
     "seq",
     "agent",
+    "project",
     "label",
     "kind",
     "slots",
@@ -258,6 +260,7 @@ impl Request {
         out.insert("id".to_string(), Value::String(self.id.clone()));
         out.insert("seq".to_string(), Value::from(self.seq));
         out.insert("agent".to_string(), Value::String(self.agent.clone()));
+        out.insert("project".to_string(), Value::String(self.project.clone()));
         out.insert("label".to_string(), Value::String(self.label.clone()));
         out.insert("kind".to_string(), Value::String(self.kind.clone()));
         out.insert("slots".to_string(), Value::from(self.slots as u64));
@@ -329,6 +332,7 @@ impl Request {
             id: as_str(req_key(data, "id")?, "id")?,
             seq: as_i64(req_key(data, "seq")?, "seq")?,
             agent: as_str(req_key(data, "agent")?, "agent")?,
+            project: as_opt_str(data.get("project"), "project")?.unwrap_or_default(),
             label: as_str(req_key(data, "label")?, "label")?,
             kind,
             slots,
@@ -385,6 +389,7 @@ impl Request {
 pub struct RunningJob {
     pub id: Option<String>,
     pub agent: Option<String>,
+    pub project: String,
     pub kind: String,
     pub label: String,
     pub box_name: String,
@@ -477,6 +482,7 @@ pub struct RunArgs {
     pub kind: String,
     pub est_text: Option<String>,
     pub wait_text: Option<String>,
+    pub project: Option<String>,
     pub label: String,
     pub prefer: Option<String>,
     pub allow_io: bool,

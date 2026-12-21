@@ -343,3 +343,83 @@ test("renders light command stats, pressure badges, and per-agent tooltip", () =
   assert.ok(rows.some((r) => r[1] === "Rate refusals (1h)" && r[2] === "4"));
   assert.ok(rows.some((r) => r[1] === "Slot waits (1h)" && r[2].includes("1.8s")));
 });
+
+test("renders 8-character project names on slots and queue rows with full names in tooltips", () => {
+  const container = new FakeNode("div");
+  const { ctx, tipCalls } = makeCtx();
+  const now = ctx.now;
+  plugin.render(
+    container,
+    {
+      v: 1,
+      box: "workstation",
+      mode: "shared",
+      exclusive: false,
+      slots_total: 2,
+      slots_used: 2,
+      slots_free: 0,
+      queued: 1,
+      slots: [
+        {
+          id: 1,
+          state: "busy",
+          kind: "shared",
+          job: "q901",
+          project: "box-locks",
+          agent: "agy-1",
+          label: "build",
+          started_ms: now - 60_000,
+          est_s: 600,
+          ends_ms: now + 540_000,
+        },
+        {
+          id: 2,
+          state: "busy",
+          kind: "shared",
+          job: "q902",
+          project: "blaze",
+          agent: "agy-2",
+          started_ms: now - 30_000,
+          est_s: 600,
+          ends_ms: now + 570_000,
+        },
+      ],
+      next_queue: [
+        {
+          id: "q903",
+          kind: "shared",
+          project: "injection-molding",
+          agent: "agy-3",
+          est_s: 900,
+          eta_ms: now + 540_000,
+        },
+      ],
+      updated_ms: now,
+    },
+    ctx,
+  );
+
+  const jobRows = findAll(container, (n) => n.className === "bl-job-row");
+  assert.equal(jobRows.length, 2);
+  const row1Text = collectText(jobRows[0]);
+  const row2Text = collectText(jobRows[1]);
+  assert.match(row1Text, /box-loc… · build/);
+  assert.doesNotMatch(row1Text, /q901/);
+  assert.match(row2Text, /blaze/);
+  assert.doesNotMatch(row2Text, /q902/);
+  assert.doesNotMatch(row2Text, /agy-2/);
+
+  const queueRows = findAll(container, (n) => n.className === "bl-queue-row");
+  assert.equal(queueRows.length, 1);
+  const qText = collectText(queueRows[0]);
+  assert.match(qText, /injecti…/);
+  assert.doesNotMatch(qText, /q903/);
+
+  jobRows[0].dispatch("mousemove", { clientX: 10, clientY: 20 });
+  assert.ok(tipCalls[0].rows.some((r) => r[2] === "q901 (shared)"));
+  assert.ok(tipCalls[0].rows.some((r) => r[1] === "Project" && r[2] === "box-locks"));
+
+  queueRows[0].dispatch("mousemove", { clientX: 30, clientY: 40 });
+  assert.ok(tipCalls[1].rows.some((r) => r[1] === "q903"));
+  assert.ok(tipCalls[1].rows.some((r) => r[1] === "Project" && r[2] === "injection-molding"));
+});

@@ -12,11 +12,13 @@ use crate::duration::format_duration;
 use crate::light::{self, BoxLightStats};
 use crate::liveness::{lock_busy, read_slot_info, slot_busy};
 use crate::model::{Plan, PlanEntry, QueueState, Request, RunningJob, Target};
+use crate::project;
 use crate::schedule;
 use crate::store::QueueStore;
 
-const QUEUE_HEADERS: [&str; 9] = [
+const QUEUE_HEADERS: [&str; 10] = [
     "id",
+    "project",
     "agent",
     "kind",
     "est",
@@ -26,7 +28,7 @@ const QUEUE_HEADERS: [&str; 9] = [
     "ETA",
     "latest",
 ];
-const QUEUE_MIN_WIDTHS: [usize; 8] = [4, 5, 9, 4, 8, 14, 3, 13];
+const QUEUE_MIN_WIDTHS: [usize; 9] = [4, 8, 5, 9, 4, 8, 14, 3, 13];
 const CEIL_EPS: f64 = 1e-9;
 
 /// State and info of one slot on a box.
@@ -256,6 +258,11 @@ pub fn entry_json(
             .unwrap_or(Value::Null),
     );
     out.insert(
+        "project".to_string(),
+        req.map(|r| Value::String(project::effective_project(&r.project, &r.cwd)))
+            .unwrap_or(Value::Null),
+    );
+    out.insert(
         "label".to_string(),
         req.map(|r| Value::String(r.label.clone()))
             .unwrap_or(Value::Null),
@@ -342,6 +349,7 @@ pub fn queue_json(s: &Snapshot) -> Value {
                     .map(|x| Value::String(x.clone()))
                     .unwrap_or(Value::Null),
             );
+            jmap.insert("project".to_string(), Value::String(job.project.clone()));
             jmap.insert("kind".to_string(), Value::String(job.kind.clone()));
             jmap.insert("label".to_string(), Value::String(job.label.clone()));
             jmap.insert("slots".to_string(), Value::from(job.slots as u64));
@@ -621,14 +629,23 @@ fn format_job_status_line(
         format!("(ends {tilde}{})", hhmm(pend))
     };
 
+    let proj_disp = project::truncate_project(&job.project, project::PROJECT_DISPLAY_MAX);
     let mut parts: Vec<String> = Vec::new();
     if let Some(ref jid) = job.id {
-        parts.push(jid.clone());
+        if !proj_disp.is_empty() {
+            parts.push(format!("{proj_disp} ({jid})"));
+        } else {
+            parts.push(jid.clone());
+        }
         if let Some(ref ag) = job.agent {
             parts.push(format!("agent={ag}"));
         }
     } else {
-        parts.push("legacy job".to_string());
+        if !proj_disp.is_empty() {
+            parts.push(format!("{proj_disp} (legacy job)"));
+        } else {
+            parts.push("legacy job".to_string());
+        }
         if let Some(pid_text) = info.get("pid").map(|s| s.trim()).filter(|s| !s.is_empty()) {
             parts.push(format!("pid={pid_text}"));
         }
@@ -772,10 +789,19 @@ pub fn status_text(s: &Snapshot, only: Option<&[String]>) -> String {
                 } else {
                     format!("({})", req.target.text())
                 };
+                let proj_disp = project::truncate_project(
+                    &project::effective_project(&req.project, &req.cwd),
+                    project::PROJECT_DISPLAY_MAX,
+                );
+                let id_disp = if !proj_disp.is_empty() {
+                    format!("{proj_disp} ({})", req.id)
+                } else {
+                    req.id.clone()
+                };
                 let left = format!(
                     "{}) {} {} {} {} {tgt}",
                     entry.position_on_box,
-                    req.id,
+                    id_disp,
                     req.agent,
                     req.kind,
                     format_duration(req.est_s as f64)
@@ -783,7 +809,7 @@ pub fn status_text(s: &Snapshot, only: Option<&[String]>) -> String {
                 let right = format_status_eta(entry, false);
                 qrows.push((left, right));
             }
-            let width = qrows.iter().map(|(l, _)| l.len()).max().unwrap_or(0);
+            let width = qrows.iter().map(|(l, _)| l.chars().count()).max().unwrap_or(0);
             for (idx, (left, right)) in qrows.into_iter().enumerate() {
                 let lead = if idx == 0 { "  queue: " } else { "         " };
                 lines.push(format!("{lead}{left:<width$}  {right}"));
@@ -795,9 +821,18 @@ pub fn status_text(s: &Snapshot, only: Option<&[String]>) -> String {
         lines.push("unplaced:".to_string());
         let mut urows: Vec<(String, String)> = Vec::new();
         for (req, entry) in unplaced {
+            let proj_disp = project::truncate_project(
+                &project::effective_project(&req.project, &req.cwd),
+                project::PROJECT_DISPLAY_MAX,
+            );
+            let id_disp = if !proj_disp.is_empty() {
+                format!("{proj_disp} ({})", req.id)
+            } else {
+                req.id.clone()
+            };
             let left = format!(
                 "{} {} {} {} ({})",
-                req.id,
+                id_disp,
                 req.agent,
                 req.kind,
                 format_duration(req.est_s as f64),
@@ -806,7 +841,7 @@ pub fn status_text(s: &Snapshot, only: Option<&[String]>) -> String {
             let right = format_status_eta(entry, true);
             urows.push((left, right));
         }
-        let width = urows.iter().map(|(l, _)| l.len()).max().unwrap_or(0);
+        let width = urows.iter().map(|(l, _)| l.chars().count()).max().unwrap_or(0);
         for (left, right) in urows {
             lines.push(format!("  {left:<width$}  {right}"));
         }
@@ -839,12 +874,19 @@ fn format_running_queue_line(job: &RunningJob, now: f64, qconf: &QueueConfig) ->
     let tilde = if job.approximate { "~" } else { "" };
     let est_end = job.start + (job.est_s as f64);
 
+    let proj_disp = project::truncate_project(&job.project, project::PROJECT_DISPLAY_MAX);
     let mut parts: Vec<String> = Vec::new();
     if let Some(ref jid) = job.id {
-        parts.push(jid.clone());
+        if !proj_disp.is_empty() {
+            parts.push(format!("{proj_disp} ({jid})"));
+        } else {
+            parts.push(jid.clone());
+        }
         if let Some(ref ag) = job.agent {
             parts.push(ag.clone());
         }
+    } else if !proj_disp.is_empty() {
+        parts.push(format!("{proj_disp} (legacy job)"));
     } else {
         parts.push("legacy job".to_string());
     }
@@ -871,7 +913,7 @@ pub fn queue_text(s: &Snapshot) -> String {
     let waiting = s.state.waiting();
     let waiting_by_id: HashMap<&str, &Request> =
         waiting.iter().map(|r| (r.id.as_str(), r)).collect();
-    let mut rows: Vec<[String; 9]> = Vec::new();
+    let mut rows: Vec<[String; 10]> = Vec::new();
 
     for req_id in &s.plan.order {
         let Some(&req) = waiting_by_id.get(req_id.as_str()) else {
@@ -879,6 +921,15 @@ pub fn queue_text(s: &Snapshot) -> String {
         };
         let Some(entry) = s.plan.entries.get(req_id) else {
             continue;
+        };
+        let proj_disp = project::truncate_project(
+            &project::effective_project(&req.project, &req.cwd),
+            project::PROJECT_DISPLAY_MAX,
+        );
+        let proj_cell = if proj_disp.is_empty() {
+            "-".to_string()
+        } else {
+            proj_disp
         };
         let box_cell = entry.box_name.clone().unwrap_or_else(|| "-".to_string());
         let eta_cell = format_queue_eta_cell(entry, s.now);
@@ -888,6 +939,7 @@ pub fn queue_text(s: &Snapshot) -> String {
             .unwrap_or_else(|| "-".to_string());
         rows.push([
             req.id.clone(),
+            proj_cell,
             req.agent.clone(),
             req.kind.clone(),
             format_duration(req.est_s as f64),
@@ -903,23 +955,27 @@ pub fn queue_text(s: &Snapshot) -> String {
     if rows.is_empty() {
         lines.push("queue: (empty)".to_string());
     } else {
-        let header_row: [String; 9] = QUEUE_HEADERS.map(str::to_string);
-        let mut all_rows: Vec<[String; 9]> = Vec::with_capacity(rows.len() + 1);
+        let header_row: [String; 10] = QUEUE_HEADERS.map(str::to_string);
+        let mut all_rows: Vec<[String; 10]> = Vec::with_capacity(rows.len() + 1);
         all_rows.push(header_row);
         all_rows.extend(rows);
 
-        let mut widths = [0usize; 8];
-        for col in 0..8 {
-            let max_cell = all_rows.iter().map(|r| r[col].len()).max().unwrap_or(0);
+        let mut widths = [0usize; 9];
+        for col in 0..9 {
+            let max_cell = all_rows
+                .iter()
+                .map(|r| r[col].chars().count())
+                .max()
+                .unwrap_or(0);
             widths[col] = QUEUE_MIN_WIDTHS[col].max(max_cell);
         }
         for row in all_rows {
-            let mut padded: Vec<String> = Vec::with_capacity(9);
-            for col in 0..8 {
+            let mut padded: Vec<String> = Vec::with_capacity(10);
+            for col in 0..9 {
                 let w = widths[col];
                 padded.push(format!("{:<w$}", row[col]));
             }
-            padded.push(row[8].clone());
+            padded.push(row[9].clone());
             lines.push(padded.join("  "));
         }
     }

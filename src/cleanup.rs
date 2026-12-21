@@ -13,6 +13,7 @@ use crate::errors::EX_REFUSED;
 use crate::history::History;
 use crate::liveness::{pid_alive, pid_state, read_slot_info, remove_slot_info, slot_busy};
 use crate::model::{QueueState, Request, RunningJob, Tombstone};
+use crate::project;
 
 const HARD_HEARTBEAT_S: f64 = 600.0;
 
@@ -253,6 +254,7 @@ pub fn cleanup(
             m.insert("id".to_string(), Value::String(req.id));
             m.insert("seq".to_string(), Value::from(req.seq));
             m.insert("agent".to_string(), Value::String(req.agent));
+            m.insert("project".to_string(), Value::String(req.project));
             m.insert("label".to_string(), Value::String(req.label));
             m.insert("kind".to_string(), Value::String(req.kind));
             m.insert(
@@ -312,6 +314,9 @@ fn build_foreign_job(
     } else {
         "shared".to_string()
     };
+    let raw_proj = info.get("project").map(String::as_str).unwrap_or("");
+    let raw_cwd = info.get("cwd").map(String::as_str).unwrap_or("");
+    let project = project::effective_project(raw_proj, raw_cwd);
     let label = info.get("label").cloned().unwrap_or_default();
     let start = parse_foreign_start(&info, now);
 
@@ -325,6 +330,7 @@ fn build_foreign_job(
     RunningJob {
         id: job_id,
         agent,
+        project,
         kind,
         label,
         box_name: box_name.to_string(),
@@ -354,9 +360,11 @@ pub fn collect_running(
         if let Some(ref bn) = req.box_name {
             running_keys.insert((bn.clone(), req.id.clone()));
         }
+        let project = project::effective_project(&req.project, &req.cwd);
         jobs.push(RunningJob {
             id: Some(req.id),
             agent: Some(req.agent),
+            project,
             kind: req.kind,
             label: req.label,
             box_name: bname,

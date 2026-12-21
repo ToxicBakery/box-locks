@@ -748,6 +748,7 @@ fn main_queue_inner(argv: &[String], env: &HashMap<String, String>) -> BoxResult
             id: "what-if".to_string(),
             seq: state.next_seq,
             agent: me,
+            project: String::new(),
             label: String::new(),
             kind: kind.to_string(),
             slots: if kind == "shared" { 1 } else { 0 },

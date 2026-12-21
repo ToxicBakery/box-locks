@@ -741,6 +741,7 @@ mod tests {
             id: id.to_string(),
             seq,
             agent: agent.to_string(),
+            project: String::new(),
             label: String::new(),
             kind: kind.to_string(),
             slots: if kind == "shared" { 1 } else { 2 },
@@ -789,6 +790,7 @@ mod tests {
             RunningJob {
                 id: Some("s1".to_string()),
                 agent: Some("A".to_string()),
+                project: String::new(),
                 kind: "shared".to_string(),
                 label: String::new(),
                 box_name: "worker-01".to_string(),
@@ -803,6 +805,7 @@ mod tests {
             RunningJob {
                 id: Some("s2".to_string()),
                 agent: Some("B".to_string()),
+                project: String::new(),
                 kind: "shared".to_string(),
                 label: String::new(),
                 box_name: "worker-01".to_string(),

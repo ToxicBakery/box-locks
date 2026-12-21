@@ -41,6 +41,7 @@ fn run_boxq(args: &[&str], envs: &[(&str, &str)]) -> Output {
     let mut cmd = Command::new(bin_path());
     cmd.args(args);
     cmd.env_remove("BOX_AGENT")
+        .env_remove("BOX_PROJECT")
         .env_remove("BOX_CONF_DIR")
         .env_remove("BOX_STATE_DIR")
         .env_remove("BOX_HOME")
@@ -217,6 +218,8 @@ fn test_hostpulse_dump_and_live_exclusive_and_shared_jobs() {
             "--allow-io",
             "--est",
             "10m",
+            "--project",
+            "box-locks",
             "--label",
             "bench-1",
             "--",
@@ -225,6 +228,7 @@ fn test_hostpulse_dump_and_live_exclusive_and_shared_jobs() {
         .env("BOX_CONF_DIR", &conf)
         .env("BOX_STATE_DIR", &state)
         .env("BOX_AGENT", "test-agent")
+        .env_remove("BOX_PROJECT")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -256,9 +260,21 @@ fn test_hostpulse_dump_and_live_exclusive_and_shared_jobs() {
     assert_eq!(slots.len(), 2);
     assert_eq!(slots[0]["state"], "busy");
     assert_eq!(slots[0]["kind"], "exclusive");
+    assert_eq!(slots[0]["project"], "box-locks");
     assert_eq!(slots[0]["label"], "bench-1");
     assert_eq!(slots[0]["agent"], "test-agent");
     assert_eq!(slots[1]["kind"], "exclusive");
+
+    // Verify CLI status and queue views display the truncated 8-char project name alongside job ID.
+    let status_out = run_boxq(&["status", "workstation"], &envs);
+    assert!(status_out.status.success());
+    let status_text = String::from_utf8_lossy(&status_out.stdout);
+    assert!(status_text.contains("box-loc… (q1)"), "status={status_text}");
+
+    let queue_out = run_boxq(&["queue", "workstation"], &envs);
+    assert!(queue_out.status.success());
+    let queue_text = String::from_utf8_lossy(&queue_out.stdout);
+    assert!(queue_text.contains("box-loc… (q1)"), "queue={queue_text}");
 
     fs::write(&stop_file, b"done").unwrap();
     let status = job.wait().unwrap();

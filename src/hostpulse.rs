@@ -15,6 +15,7 @@ use serde_json::{Map, Value};
 use crate::config::{BoxConfig, QueueConfig};
 use crate::light::{BoxLightStats, LIGHT_STATS_WINDOW_S};
 use crate::model::{PlanEntry, Request, RunningJob};
+use crate::project;
 use crate::remote::shlex_quote;
 use crate::schedule;
 use crate::views::{self, SlotView, Snapshot};
@@ -86,6 +87,13 @@ fn build_slot_entry(
 
     let Some(job) = job else {
         obj.insert("kind".to_string(), Value::String("legacy".to_string()));
+        let legacy_proj = project::effective_project(
+            info.get("project").map(String::as_str).unwrap_or(""),
+            info.get("cwd").map(String::as_str).unwrap_or(""),
+        );
+        if !legacy_proj.is_empty() {
+            obj.insert("project".to_string(), Value::String(legacy_proj));
+        }
         if let Some(pid) = info.get("pid").map(|s| s.trim()).filter(|s| !s.is_empty()) {
             obj.insert("label".to_string(), Value::String(format!("pid {pid}")));
         }
@@ -104,6 +112,9 @@ fn build_slot_entry(
         if !agent.is_empty() {
             obj.insert("agent".to_string(), Value::String(agent.clone()));
         }
+    }
+    if !job.project.is_empty() {
+        obj.insert("project".to_string(), Value::String(job.project.clone()));
     }
     if !job.label.is_empty() {
         obj.insert("label".to_string(), Value::String(job.label.clone()));
@@ -130,6 +141,10 @@ fn build_queue_entry(req: &Request, entry: &PlanEntry) -> Value {
     obj.insert("est_s".to_string(), Value::from(req.est_s));
     if !req.agent.is_empty() {
         obj.insert("agent".to_string(), Value::String(req.agent.clone()));
+    }
+    let proj = project::effective_project(&req.project, &req.cwd);
+    if !proj.is_empty() {
+        obj.insert("project".to_string(), Value::String(proj));
     }
     if !req.label.is_empty() {
         obj.insert("label".to_string(), Value::String(req.label.clone()));
@@ -431,7 +446,9 @@ pub fn fit_payload(mut val: Value) -> Value {
     if let Some(Value::Array(slots)) = val.as_object_mut().and_then(|o| o.get_mut("slots")) {
         for item in slots.iter_mut() {
             if let Some(sobj) = item.as_object_mut() {
-                sobj.retain(|k, _| matches!(k.as_str(), "id" | "state" | "kind" | "job"));
+                sobj.retain(|k, _| {
+                    matches!(k.as_str(), "id" | "state" | "kind" | "job" | "project")
+                });
             }
         }
     }
@@ -635,6 +652,7 @@ mod tests {
             let job = RunningJob {
                 id: Some("q10".to_string()),
                 agent: Some("agy-1".to_string()),
+                project: "box-locks".to_string(),
                 kind: "exclusive".to_string(),
                 label: "bench".to_string(),
                 box_name: "workstation".to_string(),
@@ -660,6 +678,7 @@ mod tests {
             let job = RunningJob {
                 id: Some("q11".to_string()),
                 agent: Some("cc-1".to_string()),
+                project: "blaze".to_string(),
                 kind: "shared".to_string(),
                 label: "build".to_string(),
                 box_name: "workstation".to_string(),
@@ -703,6 +722,7 @@ mod tests {
             id: "q12".to_string(),
             seq: 12,
             agent: "agy-2".to_string(),
+            project: "solver3d".to_string(),
             label: "next".to_string(),
             kind: "exclusive".to_string(),
             slots: 4,
@@ -785,7 +805,9 @@ mod tests {
         assert_eq!(val["slots"].as_array().unwrap().len(), 4);
         assert_eq!(val["slots"][0]["kind"], "exclusive");
         assert_eq!(val["slots"][0]["job"], "q10");
+        assert_eq!(val["slots"][0]["project"], "box-locks");
         assert_eq!(val["next_queue"][0]["id"], "q12");
+        assert_eq!(val["next_queue"][0]["project"], "solver3d");
         assert!(encode_compact(&val).unwrap().len() <= MAX_PAYLOAD_BYTES);
 
         let snap_shared = sample_snapshot(false, false);
