@@ -22,6 +22,7 @@ const FLAG_OPTIONS: &[&str] = &["--exclusive", "--light", "--allow-io", "--quiet
 const VALUE_OPTIONS: &[&str] = &[
     "--any",
     "--tag",
+    "--slots",
     "--est",
     "--wait",
     "--project",
@@ -55,6 +56,7 @@ Options:
   --wait DUR           Maximum queue wait time (default 0).
                        A bare number is seconds. Use inf for no limit.
   --exclusive          Take all slots on the box.
+  --slots N            Take N shared slots on one box (default 1).
   --light              Run a short check on one box (no slot, 60s hard limit).
   --project NAME       Project name for slot status (default: BOX_PROJECT, git, or cwd).
   --label TEXT         Short job name for status and history.
@@ -90,6 +92,7 @@ pub fn parse_run_args(argv: &[String]) -> BoxResult<RunArgs> {
     let mut tags: Vec<String> = Vec::new();
     let mut seen_exclusive = false;
     let mut seen_light = false;
+    let mut slots: Option<usize> = None;
     let mut est_text: Option<String> = None;
     let mut wait_text: Option<String> = None;
     let mut project: Option<String> = None;
@@ -165,6 +168,15 @@ pub fn parse_run_args(argv: &[String]) -> BoxResult<RunArgs> {
                     any_list.get_or_insert_with(Vec::new).extend(parts);
                 }
                 "--tag" => tags.push(val.to_string()),
+                "--slots" => {
+                    let parsed: i64 = val
+                        .parse()
+                        .map_err(|_| BoxError::usage(format!("bad --slots value '{val}'")))?;
+                    if parsed < 1 {
+                        return Err(BoxError::usage(format!("bad --slots value '{val}'")));
+                    }
+                    slots = Some(parsed as usize);
+                }
                 "--est" => est_text = Some(val.to_string()),
                 "--wait" => wait_text = Some(val.to_string()),
                 "--project" => project = Some(val.to_string()),
@@ -200,7 +212,16 @@ pub fn parse_run_args(argv: &[String]) -> BoxResult<RunArgs> {
         ));
     }
 
+    if seen_exclusive && slots.is_some() {
+        return Err(BoxError::usage(
+            "cannot use --exclusive and --slots together",
+        ));
+    }
+
     if seen_light {
+        if slots.is_some() {
+            return Err(BoxError::usage("cannot use --slots with --light"));
+        }
         if est_text.is_some() {
             return Err(BoxError::usage("cannot use --est with --light"));
         }
@@ -232,6 +253,7 @@ pub fn parse_run_args(argv: &[String]) -> BoxResult<RunArgs> {
         any_list,
         tags,
         kind,
+        slots,
         est_text,
         wait_text,
         project,

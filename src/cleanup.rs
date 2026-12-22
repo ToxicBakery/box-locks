@@ -257,6 +257,7 @@ pub fn cleanup(
             m.insert("project".to_string(), Value::String(req.project));
             m.insert("label".to_string(), Value::String(req.label));
             m.insert("kind".to_string(), Value::String(req.kind));
+            m.insert("slots".to_string(), Value::from(req.slots as u64));
             m.insert(
                 "box".to_string(),
                 req.box_name.map(Value::String).unwrap_or(Value::Null),

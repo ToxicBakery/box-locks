@@ -138,6 +138,9 @@ fn build_queue_entry(req: &Request, entry: &PlanEntry) -> Value {
     let mut obj = Map::new();
     obj.insert("id".to_string(), Value::String(req.id.clone()));
     obj.insert("kind".to_string(), Value::String(req.kind.clone()));
+    if req.kind == "shared" && req.slots > 1 {
+        obj.insert("slots".to_string(), Value::from(req.slots as u64));
+    }
     obj.insert("est_s".to_string(), Value::from(req.est_s));
     if !req.agent.is_empty() {
         obj.insert("agent".to_string(), Value::String(req.agent.clone()));

@@ -423,3 +423,42 @@ test("renders 8-character project names on slots and queue rows with full names 
   assert.ok(tipCalls[1].rows.some((r) => r[1] === "q903"));
   assert.ok(tipCalls[1].rows.some((r) => r[1] === "Project" && r[2] === "injection-molding"));
 });
+
+test("renders multi-slot shared queue badge as shared(N)", () => {
+  const container = new FakeNode("div");
+  const { ctx } = makeCtx();
+  const now = ctx.now;
+  plugin.render(
+    container,
+    {
+      v: 1,
+      box: "workstation",
+      class: "workstation",
+      mode: "shared",
+      exclusive: false,
+      slots_total: 4,
+      slots_used: 2,
+      slots_free: 2,
+      queued: 1,
+      slots: [
+        { id: 1, state: "free" },
+        { id: 2, state: "free" },
+      ],
+      next_queue: [
+        {
+          id: "q910",
+          kind: "shared",
+          slots: 3,
+          project: "bigbuild",
+          est_s: 600,
+          eta_ms: now + 60_000,
+        },
+      ],
+      updated_ms: now,
+    },
+    ctx,
+  );
+  const queueRows = findAll(container, (n) => n.className === "bl-queue-row");
+  assert.equal(queueRows.length, 1);
+  assert.match(collectText(queueRows[0]), /shared\(3\)/);
+});

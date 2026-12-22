@@ -586,9 +586,13 @@ export function render(container, rawData, ctx) {
       const row = el("div", "bl-queue-row");
       const qProj = fmtProject(item.project);
       row.append(el("span", "hp-mono muted", qProj || String(item.id || "?")));
+      const qKind =
+        item.kind === "shared" && typeof item.slots === "number" && item.slots > 1
+          ? `shared(${item.slots})`
+          : String(item.kind || "shared");
       row.append(
         badge(
-          String(item.kind || "shared"),
+          qKind,
           item.kind === "exclusive" ? "warning" : "muted",
         ),
       );

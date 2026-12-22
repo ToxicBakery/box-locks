@@ -29,7 +29,7 @@ The repository ships a native Rust multicall binary (`boxq`) for Linux (`x86_64`
 
 | Kind | Invocation | Slots | Queued | Purpose |
 |---|---|---|---|---|
-| Shared | `box-run TARGET --est DUR -- <cmd>` | 1 | Yes | Builds, tests, and standard compute jobs |
+| Shared | `box-run TARGET [--slots N] --est DUR -- <cmd>` | 1..N | Yes | Builds, tests, and standard compute jobs |
 | Exclusive | `box-run TARGET --exclusive --est DUR -- <cmd>` | All | Yes | Timed benchmarks and isolated hardware runs |
 | Light | `box-run BOX --light -- <cmd>` | 0 | No | Short checks under 60 s (`git`, `ls`, `ps`, `rg`) |
 | Copy | `box-cp BOX -- rsync\|scp <args>` | 0 | No | File transfers with a 30 m default limit |

@@ -204,3 +204,19 @@ The native Rust `boxq` binary supports macOS (`arm64` and `x86_64`) as the centr
 - Install and release builds: install with `./dist/boxq-darwin-arm64 install --repo .` (or
   `boxq-darwin-x86_64`). Use `scripts/build-release.sh --all --linux-box <box>` to build all four
   targets from a macOS central host.
+
+## 14. Multi-slot shared jobs
+
+`box-run` and `box-queue --what-if` accept `--slots N` (`N >= 1`) for shared jobs that need more
+than 1 slot without `--exclusive`.
+
+- Validation: `box-run` rejects `--slots` with `--exclusive` or `--light`, and rejects a slot
+  count above the capacity of all candidate boxes (exit code 64).
+- Schedule and quotas: the scheduler reserves `N` slots in `earliest_fit` and enforces
+  `in_use + N <= max_slots_per_agent` per box unless `--limit-free` is set.
+- Locks and resources: `acquire_locks` takes `N` free slot locks atomically (and releases them if
+  fewer than `N` slots are free). `slot_resources` merges `slot_cpus`, scales `slot_cpu_quota`,
+  and computes `BOX_SLOTS` and `BOX_THREADS` for the held slots. Light jobs and copies continue
+  to run alongside multi-slot shared jobs.
+- Views: `box-status`, `box-queue`, and hostpulse display multi-slot shared jobs as `shared(N)`
+  and include `slots` in JSON entries.

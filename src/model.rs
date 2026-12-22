@@ -480,6 +480,7 @@ pub struct RunArgs {
     pub any_list: Option<Vec<String>>,
     pub tags: Vec<String>,
     pub kind: String,
+    pub slots: Option<usize>,
     pub est_text: Option<String>,
     pub wait_text: Option<String>,
     pub project: Option<String>,

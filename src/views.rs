@@ -235,13 +235,24 @@ pub fn drain_state(s: &Snapshot, box_name: &str) -> (usize, usize, usize, Option
     (jobs_running, light_running, copies_running, drained)
 }
 
+/// Return the display kind text with the slot count for multi-slot shared jobs.
+pub fn kind_label(kind: &str, slots: usize) -> String {
+    if kind == "shared" && slots > 1 {
+        format!("shared({slots})")
+    } else {
+        kind.to_string()
+    }
+}
+
 /// Build the JSON object for one queued or what-if plan entry.
+#[allow(clippy::too_many_arguments)]
 pub fn entry_json(
     s: &Snapshot,
     req: Option<&Request>,
     entry: &PlanEntry,
     target: &Target,
     kind: &str,
+    slots: usize,
     est_s: i64,
     hard_s: i64,
 ) -> Value {
@@ -268,6 +279,17 @@ pub fn entry_json(
             .unwrap_or(Value::Null),
     );
     out.insert("kind".to_string(), Value::String(kind.to_string()));
+    let slots_val = if kind == "shared" {
+        Value::from(slots.max(1) as u64)
+    } else if let Some(bname) = entry.box_name.as_deref() {
+        s.boxes
+            .get(bname)
+            .map(|b| Value::from(b.slots as u64))
+            .unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    out.insert("slots".to_string(), slots_val);
     out.insert("est_s".to_string(), Value::from(est_s));
     out.insert("hard_s".to_string(), Value::from(hard_s));
     out.insert("target".to_string(), target.to_json());
@@ -430,6 +452,7 @@ pub fn queue_json(s: &Snapshot) -> Value {
             entry,
             &req.target,
             &req.kind,
+            req.slots,
             req.est_s,
             req.hard_s,
         ));
@@ -650,7 +673,7 @@ fn format_job_status_line(
             parts.push(format!("pid={pid_text}"));
         }
     }
-    parts.push(job.kind.clone());
+    parts.push(kind_label(&job.kind, job.slots));
     if !job.label.is_empty() {
         parts.push(format!("label='{}'", job.label));
     }
@@ -803,7 +826,7 @@ pub fn status_text(s: &Snapshot, only: Option<&[String]>) -> String {
                     entry.position_on_box,
                     id_disp,
                     req.agent,
-                    req.kind,
+                    kind_label(&req.kind, req.slots),
                     format_duration(req.est_s as f64)
                 );
                 let right = format_status_eta(entry, false);
@@ -834,7 +857,7 @@ pub fn status_text(s: &Snapshot, only: Option<&[String]>) -> String {
                 "{} {} {} {} ({})",
                 id_disp,
                 req.agent,
-                req.kind,
+                kind_label(&req.kind, req.slots),
                 format_duration(req.est_s as f64),
                 req.target.text()
             );
@@ -890,7 +913,7 @@ fn format_running_queue_line(job: &RunningJob, now: f64, qconf: &QueueConfig) ->
     } else {
         parts.push("legacy job".to_string());
     }
-    parts.push(job.kind.clone());
+    parts.push(kind_label(&job.kind, job.slots));
     parts.push(job.box_name.clone());
     parts.push(format!("since {}", hhmm(job.start)));
     if !job.approximate {
@@ -941,7 +964,7 @@ pub fn queue_text(s: &Snapshot) -> String {
             req.id.clone(),
             proj_cell,
             req.agent.clone(),
-            req.kind.clone(),
+            kind_label(&req.kind, req.slots),
             format_duration(req.est_s as f64),
             req.target.text(),
             box_cell,

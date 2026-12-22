@@ -27,6 +27,7 @@ const HISTORY_MIN_WIDTHS: [usize; 6] = [4, 5, 4, 4, 4, 5];
 const QUEUE_VALUE_OPTIONS: &[&str] = &[
     "--any",
     "--tag",
+    "--slots",
     "--est",
     "--label",
     "--reason",
@@ -35,7 +36,7 @@ const QUEUE_VALUE_OPTIONS: &[&str] = &[
     "--box",
 ];
 const QUEUE_USAGE: &str = "usage: box-queue [TARGET] [--json] | \
-    --what-if [TARGET] [--any LIST] [--tag TAG]... [--exclusive] --est DUR [--json] | \
+    --what-if [TARGET] [--any LIST] [--tag TAG]... [--exclusive | --slots N] --est DUR [--json] | \
     --history [--label L] [--json] | \
     cancel <id> [--reason TEXT] | \
     bump <id> [--priority N] | \
@@ -46,7 +47,7 @@ const QUEUE_USAGE: &str = "usage: box-queue [TARGET] [--json] | \
 const QUEUE_HELP: &str = "\
 usage:
   box-queue [TARGET] [--json]
-  box-queue --what-if [TARGET] [--any LIST] [--tag TAG]... [--exclusive] --est DUR [--json]
+  box-queue --what-if [TARGET] [--any LIST] [--tag TAG]... [--exclusive | --slots N] --est DUR [--json]
   box-queue --history [--label L] [--json]
   box-queue cancel <id> [--reason TEXT]
   box-queue bump <id> [--priority N]
@@ -79,6 +80,7 @@ pub struct QueueArgs {
     pub any_list: Option<Vec<String>>,
     pub tags: Vec<String>,
     pub exclusive: bool,
+    pub slots: Option<usize>,
     pub est_text: Option<String>,
     pub label: Option<String>,
     pub req_id: Option<String>,
@@ -246,6 +248,7 @@ pub fn parse_queue_args(argv: &[String]) -> BoxResult<QueueArgs> {
     let mut seen_what_if = false;
     let mut seen_history = false;
     let mut exclusive = false;
+    let mut slots: Option<usize> = None;
     let mut any_list: Option<Vec<String>> = None;
     let mut tags: Vec<String> = Vec::new();
     let mut est_text: Option<String> = None;
@@ -283,7 +286,7 @@ pub fn parse_queue_args(argv: &[String]) -> BoxResult<QueueArgs> {
             continue;
         }
 
-        if matches!(opt, "--any" | "--tag" | "--est" | "--label") {
+        if matches!(opt, "--any" | "--tag" | "--slots" | "--est" | "--label") {
             let (val, next_i) = take_opt_value(argv, i, opt, eq_val, has_eq)?;
             i = next_i;
             if val.is_empty() {
@@ -295,6 +298,15 @@ pub fn parse_queue_args(argv: &[String]) -> BoxResult<QueueArgs> {
                     any_list.get_or_insert_with(Vec::new).extend(parts);
                 }
                 "--tag" => tags.push(val.to_string()),
+                "--slots" => {
+                    let parsed: i64 = val
+                        .parse()
+                        .map_err(|_| BoxError::usage(format!("bad --slots value '{val}'")))?;
+                    if parsed < 1 {
+                        return Err(BoxError::usage(format!("bad --slots value '{val}'")));
+                    }
+                    slots = Some(parsed as usize);
+                }
                 "--est" => est_text = Some(val.to_string()),
                 "--label" => label = Some(val.to_string()),
                 _ => {}
@@ -316,6 +328,7 @@ pub fn parse_queue_args(argv: &[String]) -> BoxResult<QueueArgs> {
             || any_list.is_some()
             || !tags.is_empty()
             || exclusive
+            || slots.is_some()
             || est_text.is_some()
         {
             return Err(BoxError::usage("option is not valid with --history"));
@@ -332,6 +345,11 @@ pub fn parse_queue_args(argv: &[String]) -> BoxResult<QueueArgs> {
         if label.is_some() {
             return Err(BoxError::usage("cannot use --label with --what-if"));
         }
+        if exclusive && slots.is_some() {
+            return Err(BoxError::usage(
+                "cannot use --exclusive and --slots together",
+            ));
+        }
         if est_text.is_none() {
             return Err(BoxError::usage("--what-if needs --est DUR"));
         }
@@ -342,6 +360,7 @@ pub fn parse_queue_args(argv: &[String]) -> BoxResult<QueueArgs> {
             any_list,
             tags,
             exclusive,
+            slots,
             est_text,
             ..QueueArgs::default()
         });
@@ -358,6 +377,9 @@ pub fn parse_queue_args(argv: &[String]) -> BoxResult<QueueArgs> {
     }
     if exclusive {
         return Err(BoxError::usage("cannot use --exclusive without --what-if"));
+    }
+    if slots.is_some() {
+        return Err(BoxError::usage("cannot use --slots without --what-if"));
     }
     if est_text.is_some() {
         return Err(BoxError::usage("cannot use --est without --what-if"));
@@ -714,6 +736,11 @@ fn main_queue_inner(argv: &[String], env: &HashMap<String, String>) -> BoxResult
         } else {
             "shared"
         };
+        let req_slots = if args.exclusive {
+            0
+        } else {
+            args.slots.unwrap_or(1)
+        };
 
         let store = QueueStore::new(&sdir);
         let (now, boxes, qconf, target, state, running) = {
@@ -751,7 +778,7 @@ fn main_queue_inner(argv: &[String], env: &HashMap<String, String>) -> BoxResult
             project: String::new(),
             label: String::new(),
             kind: kind.to_string(),
-            slots: if kind == "shared" { 1 } else { 0 },
+            slots: req_slots,
             est_s,
             hard_s,
             target: target.clone(),
@@ -794,7 +821,8 @@ fn main_queue_inner(argv: &[String], env: &HashMap<String, String>) -> BoxResult
             copies: BTreeMap::new(),
         };
         if args.as_json {
-            let data = views::entry_json(&snap, None, &entry, &target, kind, est_s, hard_s);
+            let data =
+                views::entry_json(&snap, None, &entry, &target, kind, req_slots, est_s, hard_s);
             println!(
                 "{}",
                 serde_json::to_string_pretty(&data).unwrap_or_else(|_| "{}".to_string())

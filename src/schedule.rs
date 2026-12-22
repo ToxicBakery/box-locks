@@ -198,6 +198,13 @@ fn box_skip_reason(
         }
         return Some(format!("{} is off", box_cfg.name));
     }
+    let need = need_slots(req, box_cfg);
+    if req.kind == "shared" && need > box_cfg.slots {
+        return Some(format!(
+            "needs {need} slots; {} has {}",
+            box_cfg.name, box_cfg.slots
+        ));
+    }
     let limit = box_cfg.max_est(&req.kind).unwrap_or(0);
     if req.est_s > limit {
         let est_text = format_duration(req.est_s as f64);
@@ -212,10 +219,47 @@ fn box_skip_reason(
 
 fn need_slots(req: &Request, box_cfg: &BoxConfig) -> usize {
     if req.kind == "shared" {
-        1
+        req.slots.max(1)
     } else {
         box_cfg.slots
     }
+}
+
+fn agent_limit_reason(in_use: usize, need: usize, limit: usize) -> String {
+    if need <= 1 {
+        format!("agent limit: {in_use} slots in use")
+    } else if in_use == 0 {
+        format!("agent limit: needs {need} slots (max_slots_per_agent={limit})")
+    } else {
+        format!(
+            "agent limit: {in_use} slots in use, needs {need} (max_slots_per_agent={limit})"
+        )
+    }
+}
+
+fn agent_limit_eta(
+    ends: &[(f64, usize)],
+    in_use: usize,
+    need: usize,
+    limit: usize,
+) -> Option<f64> {
+    if need > limit {
+        return None;
+    }
+    let required_free = (in_use + need).saturating_sub(limit);
+    if required_free == 0 {
+        return None;
+    }
+    let mut ordered = ends.to_vec();
+    ordered.sort_by(|a, b| cmp_f64(a.0, b.0));
+    let mut freed = 0usize;
+    for (end, slots) in ordered {
+        freed += slots;
+        if freed >= required_free {
+            return Some(end);
+        }
+    }
+    None
 }
 
 fn add_reservation(
@@ -286,7 +330,7 @@ pub fn plan(
         .collect();
 
     let mut agent_box_slots: HashMap<(String, String), usize> = HashMap::new();
-    let mut agent_box_ends: HashMap<(String, String), Vec<f64>> = HashMap::new();
+    let mut agent_box_ends: HashMap<(String, String), Vec<(f64, usize)>> = HashMap::new();
     for job in running {
         if let Some(tl) = timelines.get_mut(&job.box_name) {
             let end = planned_end(job, now, qconf).max(now + 60.0);
@@ -302,7 +346,7 @@ pub fn plan(
                 agent_box_ends
                     .entry(pair)
                     .or_default()
-                    .push(planned_end(job, now, qconf));
+                    .push((planned_end(job, now, qconf), job.slots));
             }
         }
     }
@@ -352,7 +396,7 @@ pub fn plan(
         }
 
         let mut reasons: Vec<String> = Vec::new();
-        let mut limit_blocked: Vec<(String, usize)> = Vec::new();
+        let mut limit_blocked: Vec<(String, usize, usize, usize)> = Vec::new();
         let mut best: Option<Choice> = None;
 
         for name in &cands {
@@ -368,15 +412,14 @@ pub fn plan(
                     continue;
                 }
             }
+            let need = need_slots(req, box_cfg);
             let in_use = *agent_box_slots
                 .get(&(req.agent.clone(), name.clone()))
                 .unwrap_or(&0);
-            if req.kind == "shared"
-                && !req.limit_free
-                && in_use >= box_cfg.effective_max_slots(qconf)
-            {
-                limit_blocked.push((name.clone(), in_use));
-                reasons.push(format!("agent limit: {in_use} slots in use"));
+            let max_slots = box_cfg.effective_max_slots(qconf);
+            if req.kind == "shared" && !req.limit_free && in_use + need > max_slots {
+                limit_blocked.push((name.clone(), in_use, need, max_slots));
+                reasons.push(agent_limit_reason(in_use, need, max_slots));
                 continue;
             }
             let box_open = oa.expect("open_at must be Some when not skipped");
@@ -385,7 +428,7 @@ pub fn plan(
                 tl,
                 now.max(box_open),
                 req.hard_s as f64,
-                need_slots(req, box_cfg),
+                need,
                 box_cfg.slots,
                 req.settle_s,
             ) else {
@@ -439,12 +482,13 @@ pub fn plan(
                 },
             );
             if req.kind == "shared" && is_now(eta, now) {
+                let need = need_slots(req, &boxes[&chosen]);
                 let pair = (req.agent.clone(), chosen.clone());
-                *agent_box_slots.entry(pair.clone()).or_insert(0) += 1;
+                *agent_box_slots.entry(pair.clone()).or_insert(0) += need;
                 agent_box_ends
                     .entry(pair)
                     .or_default()
-                    .push(eta + (req.est_s as f64));
+                    .push((eta + (req.est_s as f64), need));
             }
             let near = eta - now <= (qconf.freeze_window as f64) + NOW_EPS;
             if !req.frozen && near && freeze_open {
@@ -454,22 +498,24 @@ pub fn plan(
                 freeze_open = false;
             }
         } else if !limit_blocked.is_empty() && limit_blocked.len() == reasons.len() {
-            let mut ends: Vec<f64> = Vec::new();
-            for (bname, _) in &limit_blocked {
+            let mut eta_cands: Vec<f64> = Vec::new();
+            for &(ref bname, in_use, need, max_slots) in &limit_blocked {
                 if let Some(list) = agent_box_ends.get(&(req.agent.clone(), bname.clone())) {
-                    ends.extend_from_slice(list);
+                    if let Some(t) = agent_limit_eta(list, in_use, need, max_slots) {
+                        eta_cands.push(t);
+                    }
                 }
             }
-            let eta = ends.into_iter().reduce(f64::min);
-            let shown_used = limit_blocked[0].1;
+            let eta = eta_cands.into_iter().reduce(f64::min);
+            let (_, shown_used, shown_need, shown_limit) = limit_blocked[0];
             entries.insert(
                 req.id.clone(),
                 PlanEntry {
                     id: Some(req.id.clone()),
                     box_name: None,
                     eta,
-                    approximate: true,
-                    reason: Some(format!("agent limit: {shown_used} slots in use")),
+                    approximate: eta.is_some(),
+                    reason: Some(agent_limit_reason(shown_used, shown_need, shown_limit)),
                     ..PlanEntry::default()
                 },
             );
@@ -511,12 +557,13 @@ pub fn plan(
             if box_skip_reason(box_cfg, &req, oa, now).is_some() {
                 continue;
             }
+            let need = need_slots(&req, box_cfg);
             let in_use = *agent_box_slots
                 .get(&(req.agent.clone(), name.clone()))
                 .unwrap_or(&0);
             if req.kind == "shared"
                 && !req.limit_free
-                && in_use >= box_cfg.effective_max_slots(qconf)
+                && in_use + need > box_cfg.effective_max_slots(qconf)
             {
                 continue;
             }
@@ -525,7 +572,7 @@ pub fn plan(
                 &timelines[name],
                 now.max(box_open),
                 req.hard_s as f64,
-                need_slots(&req, box_cfg),
+                need,
                 box_cfg.slots,
                 req.settle_s,
             ) else {
@@ -589,12 +636,13 @@ pub fn plan(
             },
         );
         if req.kind == "shared" {
+            let need = need_slots(&req, &boxes[&chosen]);
             let pair = (req.agent.clone(), chosen.clone());
-            *agent_box_slots.entry(pair.clone()).or_insert(0) += 1;
+            *agent_box_slots.entry(pair.clone()).or_insert(0) += need;
             agent_box_ends
                 .entry(pair)
                 .or_default()
-                .push(eta + (req.est_s as f64));
+                .push((eta + (req.est_s as f64), need));
         }
         if !req.frozen && eta - now <= (qconf.freeze_window as f64) + NOW_EPS {
             freeze.insert(req.id.clone(), chosen);
@@ -836,5 +884,139 @@ mod tests {
         assert_eq!(poll_after(Some(now + 60.0), now), 30);
         assert_eq!(poll_after(Some(now + 1200.0), now), 300);
         assert_eq!(poll_after(Some(now + 7200.0), now), 900);
+    }
+
+    #[test]
+    fn test_multi_slot_shared_placement_and_capacity() {
+        let now = 1000.0;
+        let qconf = QueueConfig {
+            max_slots_per_agent: 4,
+            ..QueueConfig::default()
+        };
+
+        let mut small = BoxConfig::default_for("small");
+        small.mode = "shared".to_string();
+        small.cls = "pool".to_string();
+        small.slots = 2;
+
+        let mut big = BoxConfig::default_for("big");
+        big.mode = "shared".to_string();
+        big.cls = "pool".to_string();
+        big.slots = 4;
+
+        let mut boxes = BTreeMap::new();
+        boxes.insert("small".to_string(), small);
+        boxes.insert("big".to_string(), big);
+
+        let running = vec![RunningJob {
+            id: Some("r1".to_string()),
+            agent: Some("A".to_string()),
+            project: String::new(),
+            kind: "shared".to_string(),
+            label: String::new(),
+            box_name: "big".to_string(),
+            slots: 2,
+            start: now,
+            est_s: 1200,
+            hard_s: 1800,
+            allow_io: false,
+            foreign: false,
+            approximate: false,
+        }];
+
+        // Needs 3 slots from @pool: must skip small (2 slots) and wait on big until r1 finishes.
+        let mut q1 = make_req("q1", 1, "B", "shared", 600, "big");
+        q1.slots = 3;
+        q1.target = Target {
+            boxes: None,
+            cls: Some("pool".to_string()),
+            tags: vec![],
+            extra: serde_json::Map::new(),
+        };
+
+        // Short 2-slot job on big backfills before q1 (hard_s=660 < 1200).
+        let mut q2 = make_req("q2", 2, "C", "shared", 60, "big");
+        q2.slots = 2;
+
+        let p = full_plan(now, &boxes, &running, &[q1, q2], &qconf);
+        assert_eq!(p.entries["q1"].box_name.as_deref(), Some("big"));
+        assert_eq!(p.entries["q1"].eta, Some(now + 1200.0));
+        assert_eq!(p.entries["q2"].box_name.as_deref(), Some("big"));
+        assert_eq!(p.entries["q2"].eta, Some(now));
+    }
+
+    #[test]
+    fn test_multi_slot_shared_agent_limit_and_eta() {
+        let now = 1000.0;
+        let qconf = QueueConfig {
+            max_slots_per_agent: 3,
+            ..QueueConfig::default()
+        };
+
+        let mut b = BoxConfig::default_for("big");
+        b.mode = "shared".to_string();
+        b.slots = 4;
+        let mut boxes = BTreeMap::new();
+        boxes.insert("big".to_string(), b);
+
+        // Agent A uses 2 slots across two jobs ending at +600 and +1200.
+        let running = vec![
+            RunningJob {
+                id: Some("r1".to_string()),
+                agent: Some("A".to_string()),
+                project: String::new(),
+                kind: "shared".to_string(),
+                label: String::new(),
+                box_name: "big".to_string(),
+                slots: 1,
+                start: now,
+                est_s: 600,
+                hard_s: 1200,
+                allow_io: false,
+                foreign: false,
+                approximate: false,
+            },
+            RunningJob {
+                id: Some("r2".to_string()),
+                agent: Some("A".to_string()),
+                project: String::new(),
+                kind: "shared".to_string(),
+                label: String::new(),
+                box_name: "big".to_string(),
+                slots: 1,
+                start: now,
+                est_s: 1200,
+                hard_s: 1800,
+                allow_io: false,
+                foreign: false,
+                approximate: false,
+            },
+        ];
+
+        // A requests 2 slots: 2 + 2 > 3, needs 1 slot freed -> ETA is +600.
+        let mut q1 = make_req("q1", 1, "A", "shared", 600, "big");
+        q1.slots = 2;
+
+        // A requests 3 slots: 2 + 3 > 3, needs 2 slots freed -> ETA is +1200.
+        let mut q2 = make_req("q2", 2, "A", "shared", 600, "big");
+        q2.slots = 3;
+
+        // A requests 4 slots: 4 > max_slots_per_agent (3) -> ETA unknown unless limit_free.
+        let mut q3 = make_req("q3", 3, "A", "shared", 600, "big");
+        q3.slots = 4;
+
+        let mut q4 = make_req("q4", 4, "A", "shared", 600, "big");
+        q4.slots = 4;
+        q4.limit_free = true;
+
+        let p = full_plan(now, &boxes, &running, &[q1, q2, q3, q4], &qconf);
+        assert_eq!(p.entries["q1"].box_name, None);
+        assert_eq!(p.entries["q1"].eta, Some(now + 600.0));
+        assert_eq!(p.entries["q2"].box_name, None);
+        assert_eq!(p.entries["q2"].eta, Some(now + 1200.0));
+        assert_eq!(p.entries["q3"].box_name, None);
+        assert_eq!(p.entries["q3"].eta, None);
+        assert_eq!(p.entries["q4"].box_name.as_deref(), Some("big"));
+        assert_eq!(p.entries["q4"].eta, Some(now + 1200.0));
     }
 }

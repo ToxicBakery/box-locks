@@ -36,6 +36,7 @@ const RUN_POLL_S: f64 = 0.05;
 pub struct Validated {
     pub target: Target,
     pub kind: String,
+    pub slots: usize,
     pub est_s: i64,
     pub hard_s: i64,
     pub wait_s: Option<i64>,
@@ -214,14 +215,45 @@ pub fn validate(
         )));
     }
 
+    let slots = if args.kind == "shared" {
+        let n = args.slots.unwrap_or(1);
+        if n < 1 {
+            return Err(BoxError::usage(format!("bad --slots value '{n}'")));
+        }
+        n
+    } else {
+        0
+    };
+
     let cand_names = config::candidates(&target, boxes);
-    let any_accepts = cand_names
-        .iter()
-        .any(|name| est_s <= boxes[name].max_est(&args.kind).unwrap_or(0));
-    if !any_accepts {
-        let max_limit = cand_names
+    let capable_names: Vec<&String> = if args.kind == "shared" {
+        let fit: Vec<&String> = cand_names
             .iter()
-            .map(|name| boxes[name].max_est(&args.kind).unwrap_or(0))
+            .filter(|name| slots <= boxes[*name].slots)
+            .collect();
+        if fit.is_empty() {
+            let max_slots = cand_names
+                .iter()
+                .map(|name| boxes[name].slots)
+                .max()
+                .unwrap_or(0);
+            return Err(BoxError::usage(format!(
+                "slots {slots} is above box capacity ({max_slots}) for {}",
+                target.text()
+            )));
+        }
+        fit
+    } else {
+        cand_names.iter().collect()
+    };
+
+    let any_accepts = capable_names
+        .iter()
+        .any(|name| est_s <= boxes[*name].max_est(&args.kind).unwrap_or(0));
+    if !any_accepts {
+        let max_limit = capable_names
+            .iter()
+            .map(|name| boxes[*name].max_est(&args.kind).unwrap_or(0))
             .max()
             .unwrap_or(0);
         return Err(BoxError::usage(format!(
@@ -269,6 +301,7 @@ pub fn validate(
     Ok(Validated {
         target,
         kind: args.kind.clone(),
+        slots,
         est_s,
         hard_s,
         wait_s,
@@ -401,7 +434,7 @@ pub fn submit(
 
     let (req_id, seq) = state.new_id();
     let wait_until = v.wait_s.map(|ws| now + (ws as f64));
-    let slots = if v.kind == "shared" { 1 } else { 0 };
+    let slots = v.slots;
 
     let req = Request {
         id: req_id,
@@ -462,9 +495,19 @@ fn acquire_locks(
     qconf: &QueueConfig,
 ) -> Option<(Vec<usize>, Vec<FileLock>)> {
     if req.kind == "shared" {
+        let need = req.slots.max(1);
+        if need > box_cfg.slots {
+            return None;
+        }
+        let mut slots = Vec::with_capacity(need);
+        let mut locks = Vec::with_capacity(need);
         for num in 1..=box_cfg.slots {
             if let Some(lock) = liveness::take_lock(&liveness::slot_lock_path(bdir, num)) {
-                return Some((vec![num], vec![lock]));
+                slots.push(num);
+                locks.push(lock);
+                if slots.len() == need {
+                    return Some((slots, locks));
+                }
             }
         }
         return None;
@@ -934,7 +977,7 @@ impl<'a> Waiter<'a> {
             format!(
                 "box: {} queued ({}, est {}, target {}); position {}",
                 req.id,
-                req.kind,
+                crate::views::kind_label(&req.kind, req.slots),
                 format_duration(req.est_s as f64),
                 req.target.text(),
                 entry.position
@@ -1344,6 +1387,7 @@ pub fn finish(
         m.insert("project".to_string(), Value::String(req.project.clone()));
         m.insert("label".to_string(), Value::String(req.label.clone()));
         m.insert("kind".to_string(), Value::String(req.kind.clone()));
+        m.insert("slots".to_string(), Value::from(started.slots.len() as u64));
         m.insert(
             "box".to_string(),
             Value::String(started.box_cfg.name.clone()),

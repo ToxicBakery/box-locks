@@ -792,3 +792,205 @@ fn test_macos_central_host_end_to_end() {
     assert!(String::from_utf8_lossy(&cfg_bad.stdout)
         .contains("bad-mac: cgroup_slice is not supported when os=darwin"));
 }
+
+#[test]
+fn test_multi_slot_shared_jobs_cli_and_concurrency() {
+    let tmp = TestDir::new("multislot");
+    let conf = tmp.path.join("conf");
+    let state = tmp.path.join("state");
+    fs::create_dir_all(&conf).unwrap();
+    fs::create_dir_all(&state).unwrap();
+
+    fs::write(
+        conf.join("big.conf"),
+        "transport=local\nhosts=big\nclass=pool\nslots=4\nthreads=32\nmode=shared\n",
+    )
+    .unwrap();
+    fs::write(
+        conf.join("small.conf"),
+        "transport=local\nhosts=small\nclass=pool\nslots=2\nthreads=16\nmode=shared\n",
+    )
+    .unwrap();
+    fs::write(conf.join("queue.conf"), "max_slots_per_agent=3\n").unwrap();
+
+    let bin = bin_path();
+    let cdir = conf.to_string_lossy().to_string();
+    let sdir = state.to_string_lossy().to_string();
+    let envs_a = [
+        ("BOX_CONF_DIR", cdir.as_str()),
+        ("BOX_STATE_DIR", sdir.as_str()),
+        ("BOX_AGENT", "agent-a"),
+    ];
+    let envs_b = [
+        ("BOX_CONF_DIR", cdir.as_str()),
+        ("BOX_STATE_DIR", sdir.as_str()),
+        ("BOX_AGENT", "agent-b"),
+    ];
+
+    // Usage errors for bad --slots combinations and values.
+    for args in [
+        &["box-run", "big", "--slots", "0", "--est", "1m", "--", "true"][..],
+        &["box-run", "big", "--slots", "abc", "--est", "1m", "--", "true"][..],
+        &["box-run", "big", "--slots", "2", "--exclusive", "--est", "1m", "--", "true"][..],
+        &["box-run", "big", "--slots", "2", "--light", "--", "true"][..],
+        &["box-run", "big", "--slots", "5", "--est", "1m", "--", "true"][..],
+        &["box-queue", "--slots", "2"][..],
+        &["box-queue", "--what-if", "big", "--slots", "2", "--exclusive", "--est", "1m"][..],
+    ] {
+        let out = run_bin(&bin, args, &envs_a, None);
+        assert_eq!(
+            out.status.code(),
+            Some(64),
+            "expected usage error for {args:?}, got stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Class target with --slots 3 skips small (2 slots) and runs on big (4 slots).
+    let class_out = run_bin(
+        &bin,
+        &[
+            "box-run",
+            "@pool",
+            "--slots",
+            "3",
+            "--est",
+            "1m",
+            "-q",
+            "--",
+            "printf '%s|%s|%s\\n' \"$BOX_NAME\" \"$BOX_SLOTS\" \"$BOX_THREADS\"",
+        ],
+        &envs_a,
+        None,
+    );
+    assert_eq!(
+        class_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&class_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&class_out.stdout).trim(),
+        "big|1,2,3|24"
+    );
+
+    // Hold 2 shared slots in a background job on big while testing concurrent jobs, light, and limits.
+    let ready_file = tmp.path.join("ready");
+    let stop_file = tmp.path.join("stop");
+    let hold_cmd = format!(
+        "printf '%s|%s\\n' \"$BOX_SLOTS\" \"$BOX_THREADS\"; touch {}; while [ ! -f {} ]; do sleep 0.05; done",
+        ready_file.display(),
+        stop_file.display()
+    );
+    let bg = Command::new(&bin)
+        .args(["box-run", "big", "--slots", "2", "--est", "5m", "-q", "--", &hold_cmd])
+        .env_remove("BOX_AGENT")
+        .env_remove("BOX_PROJECT")
+        .env_remove("BOX_CONF_DIR")
+        .env_remove("BOX_STATE_DIR")
+        .env_remove("BOX_HOME")
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env_remove("AGY_CONVERSATION_ID")
+        .env("BOX_CONF_DIR", &cdir)
+        .env("BOX_STATE_DIR", &sdir)
+        .env("BOX_AGENT", "agent-a")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn background multi-slot job");
+
+    for _ in 0..200 {
+        if ready_file.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(ready_file.exists(), "background job did not start");
+
+    // box-status shows slots 1-2 busy with shared(2) and slots 3, 4 free.
+    let st = run_bin(&bin, &["box-status", "big"], &envs_a, None);
+    assert_eq!(st.status.code(), Some(0));
+    let st_text = String::from_utf8_lossy(&st.stdout);
+    assert!(st_text.contains("slots 1-2:"), "status:\n{st_text}");
+    assert!(st_text.contains("shared(2)"), "status:\n{st_text}");
+    assert!(st_text.contains("slot 3: free"), "status:\n{st_text}");
+    assert!(st_text.contains("slot 4: free"), "status:\n{st_text}");
+
+    // Light jobs still run during a multi-slot shared job.
+    let light_out = run_bin(&bin, &["box-run", "big", "--light", "--", "echo ok"], &envs_b, None);
+    assert_eq!(
+        light_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&light_out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&light_out.stdout).trim(), "ok");
+
+    // Another agent can take the remaining 2 slots at the same time.
+    let peer_out = run_bin(
+        &bin,
+        &[
+            "box-run",
+            "big",
+            "--slots",
+            "2",
+            "--est",
+            "1m",
+            "-q",
+            "--",
+            "printf '%s|%s\\n' \"$BOX_SLOTS\" \"$BOX_THREADS\"",
+        ],
+        &envs_b,
+        None,
+    );
+    assert_eq!(
+        peer_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&peer_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&peer_out.stdout).trim(),
+        "3,4|16"
+    );
+
+    // Same agent asking for 2 more slots hits max_slots_per_agent=3 (2 + 2 > 3) -> exit 75.
+    let lim_out = run_bin(
+        &bin,
+        &["box-run", "big", "--slots", "2", "--est", "1m", "--", "true"],
+        &envs_a,
+        None,
+    );
+    assert_eq!(lim_out.status.code(), Some(75));
+    assert!(
+        String::from_utf8_lossy(&lim_out.stderr).contains("agent limit"),
+        "stderr={}",
+        String::from_utf8_lossy(&lim_out.stderr)
+    );
+
+    // box-queue --what-if --slots 2 --json reports slots=2 and probable_box=big for agent-b.
+    let wi_out = run_bin(
+        &bin,
+        &["box-queue", "--what-if", "big", "--slots", "2", "--est", "2m", "--json"],
+        &envs_b,
+        None,
+    );
+    assert_eq!(wi_out.status.code(), Some(0));
+    let wi_val: Value = serde_json::from_slice(&wi_out.stdout).expect("parse what-if json");
+    assert_eq!(wi_val["kind"], "shared");
+    assert_eq!(wi_val["slots"], 2);
+    assert_eq!(wi_val["probable_box"], "big");
+
+    // Release the background job and verify its output and history record.
+    fs::write(&stop_file, b"done").unwrap();
+    let bg_out = bg.wait_with_output().expect("wait bg");
+    assert_eq!(bg_out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&bg_out.stdout).trim(), "1,2|16");
+
+    let hist_out = run_bin(&bin, &["box-queue", "--history", "--json"], &envs_a, None);
+    assert_eq!(hist_out.status.code(), Some(0));
+    let hist_arr: Vec<Value> = serde_json::from_slice(&hist_out.stdout).expect("parse history");
+    assert!(hist_arr.iter().any(|item| item["kind"] == "shared" && item["slots"] == 3));
+    assert!(hist_arr.iter().any(|item| item["kind"] == "shared" && item["slots"] == 2));
+}
