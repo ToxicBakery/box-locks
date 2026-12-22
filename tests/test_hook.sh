@@ -192,6 +192,9 @@ t_msg 2 "ssh $H uptime" "--est DUR"
 t_msg 2 "ssh $H uptime" "@class"
 t_msg 2 "ssh $H uptime" "box-queue --what-if"
 t_msg 2 "ssh $H uptime" "--wait DUR"
+t_msg 2 "ssh $H uptime" "Do not name"
+t_msg 2 "ssh $H uptime" "--push ./:myjob/"
+t_msg 2 "ssh $H uptime" "Name one box only for a timed comparison"
 
 # Fake worker-02.conf blocks the new box with no hook change.
 active_conf="$extra_conf"

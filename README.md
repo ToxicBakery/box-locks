@@ -71,6 +71,10 @@ The guard checks heredocs, `$()` substitutions, backticks, `bash -c`, and wrappe
 - Blocks owner actions (`box-mode`, `box-queue bump|move|retarget`, `box-queue set --limit-free`, `box-config check`, and any extra commands in `owner_commands`) without `BOX_LEAD_ADMIN=1`.
 - Enforces `local_guard=enforce` (or `warn`) in `queue.conf` so direct local commands must use `box-run <local_box>`, with optional `local_guard_exempt` and `local_guard_eval_exempt` lists.
 
+The block message lists the facts of each box, and shows one `--push` / `--pull` example with a class target.
+It tells the agent not to name the local box only because the files are there.
+It also gives the valid reasons to name one box: a timed comparison, special hardware or tags, or a very short job.
+
 `config/examples/hooks/` has example hook entries for Claude Code (`settings.json`) and Antigravity (`hooks.json`), and the `queue.conf` keys that make the box commands mandatory.
 
 ### Native Linux and macOS Support

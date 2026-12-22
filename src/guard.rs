@@ -1300,12 +1300,30 @@ pub fn check_command(cmd: &str, cfg: &GuardConfig, enforce_local: Option<bool>) 
     check_command_inner(cmd, cfg, enforce_local, 0, false)
 }
 
+fn example_class(cfg: &GuardConfig, boxes: &BTreeMap<String, BoxConfig>) -> String {
+    for (name, box_cfg) in boxes {
+        if !cfg.local_box.is_empty() && name == &cfg.local_box {
+            continue;
+        }
+        if !box_cfg.cls.is_empty() {
+            return box_cfg.cls.clone();
+        }
+    }
+    "class".to_string()
+}
+
 /// Format the stderr refusal text for a blocked command.
 pub fn format_block_message(
     cfg: &GuardConfig,
     result: &GuardResult,
     boxes: &BTreeMap<String, BoxConfig>,
 ) -> String {
+    let local_name = if cfg.local_box.is_empty() {
+        "the local box"
+    } else {
+        cfg.local_box.as_str()
+    };
+    let ex_class = example_class(cfg, boxes);
     let local_target = if cfg.local_box.is_empty() {
         "<local-box>"
     } else {
@@ -1360,7 +1378,12 @@ pub fn format_block_message(
         lines.push("Boxes: none".to_string());
     }
     lines.extend([
-        "Name one box only when the job needs that box. If not, use --any, @class, or --need.".to_string(),
+        format!("Do not name {local_name} only because the files of the job are there. Copy the files to a different box:"),
+        format!("  box-run @{ex_class} --push ./:myjob/ --pull myjob/out/:./out/ --est 20m --wait 2h -- 'cd ~/myjob && ./run.sh'"),
+        "  --push LOCAL:REMOTE runs before the command; --pull REMOTE:LOCAL runs after it (rsync -a; 'dir/' copies the contents of dir).".to_string(),
+        "  REMOTE starts at the home folder of the box, and its parent folder must exist. Use only paths that exist on the box.".to_string(),
+        "Name one box only for a timed comparison, for special hardware or tags, or for a very short job.".to_string(),
+        "If not, use @class, --any, or --need.".to_string(),
         "The owner sets the mode with box-mode (off, hold, drain, shared, exclusive-only).".to_string(),
         "If box-run refuses a job, do not use a different way to connect to the box.".to_string(),
     ]);
@@ -1582,7 +1605,7 @@ mod tests {
         ));
         assert!(msg.contains("  box-run --any BOX1,BOX2 --est DUR [--wait DUR] -- '<cmd>'"));
         assert!(msg.contains("  box-run --need arch=x86_64,mem=20g --est DUR [--wait DUR] -- '<cmd>'"));
-        assert!(msg.contains("Name one box only when the job needs that box."));
+        assert!(!msg.contains("Name one box only when the job needs that box."));
 
         let descs = [
             "show box modes, slots, and queue",
@@ -1624,5 +1647,97 @@ mod tests {
         cfg_none.box_names.clear();
         let msg_none = format_block_message(&cfg_none, &res, &empty_boxes);
         assert!(msg_none.contains("Boxes: none\n"));
+        assert!(msg_none.contains("box-run @class --push"));
+    }
+
+    #[test]
+    fn test_format_block_message_copy_and_target_guidance() {
+        let res = GuardResult {
+            blocked: true,
+            reason: "a direct ssh, scp, or rsync to a compute box".to_string(),
+            hint: String::new(),
+            warnings: Vec::new(),
+        };
+
+        let mut ws = BoxConfig::default_for("workstation");
+        ws.cls = "workstation".to_string();
+        let mut w1 = BoxConfig::default_for("worker-01");
+        w1.cls = "worker".to_string();
+        let mut w2 = BoxConfig::default_for("worker-02");
+        w2.cls = "worker".to_string();
+        let mut mac = BoxConfig::default_for("macos-01");
+        mac.cls = "macos".to_string();
+
+        // Case 1: local_box is workstation; worker-01 and worker-02 have class worker.
+        let cfg_ws = test_cfg("off");
+        let mut boxes_ws = BTreeMap::new();
+        boxes_ws.insert("workstation".to_string(), ws.clone());
+        boxes_ws.insert("worker-01".to_string(), w1.clone());
+        boxes_ws.insert("worker-02".to_string(), w2);
+
+        let msg_ws = format_block_message(&cfg_ws, &res, &boxes_ws);
+        let lines_ws: Vec<&str> = msg_ws.lines().collect();
+        let ex_line = "  box-run @worker --push ./:myjob/ --pull myjob/out/:./out/ --est 20m --wait 2h -- 'cd ~/myjob && ./run.sh'";
+        assert!(msg_ws.contains("Do not name workstation only because"));
+        assert!(lines_ws.contains(&ex_line));
+        assert!(!ex_line.contains("/tmp"));
+        assert!(msg_ws.contains(
+            "Name one box only for a timed comparison, for special hardware or tags, or for a very short job."
+        ));
+        assert!(msg_ws.contains("If not, use @class, --any, or --need."));
+        assert!(!msg_ws.contains("Name one box only when the job needs that box."));
+
+        let last_box_idx = lines_ws
+            .iter()
+            .position(|l| l.starts_with("  workstation: "))
+            .unwrap();
+        let owner_idx = lines_ws
+            .iter()
+            .position(|l| l.starts_with("The owner sets the mode with box-mode"))
+            .unwrap();
+        let new_lines = [
+            "Do not name workstation only because the files of the job are there. Copy the files to a different box:",
+            ex_line,
+            "  --push LOCAL:REMOTE runs before the command; --pull REMOTE:LOCAL runs after it (rsync -a; 'dir/' copies the contents of dir).",
+            "  REMOTE starts at the home folder of the box, and its parent folder must exist. Use only paths that exist on the box.",
+            "Name one box only for a timed comparison, for special hardware or tags, or for a very short job.",
+            "If not, use @class, --any, or --need.",
+        ];
+        assert_eq!(owner_idx - last_box_idx - 1, new_lines.len());
+        for (offset, want) in new_lines.iter().enumerate() {
+            assert_eq!(lines_ws[last_box_idx + 1 + offset], *want);
+        }
+        let example_from_msg = lines_ws
+            .iter()
+            .find(|l| l.contains("box-run @") && l.contains("--push"))
+            .unwrap();
+        assert!(!example_from_msg.contains("/tmp"));
+
+        // Case 2: local_box is empty; macos-01 sorts before worker-01.
+        let mut cfg_empty_local = test_cfg("off");
+        cfg_empty_local.local_box.clear();
+        let mut boxes_mac = BTreeMap::new();
+        boxes_mac.insert("macos-01".to_string(), mac);
+        boxes_mac.insert("worker-01".to_string(), w1);
+
+        let msg_mac = format_block_message(&cfg_empty_local, &res, &boxes_mac);
+        assert!(msg_mac.contains("Do not name the local box only because"));
+        assert!(msg_mac.contains("box-run @macos --push"));
+        let mac_ex_line = msg_mac
+            .lines()
+            .find(|l| l.contains("box-run @") && l.contains("--push"))
+            .unwrap();
+        assert!(!mac_ex_line.contains("/tmp"));
+
+        // Case 3: workstation is the only configured box.
+        let mut boxes_only_ws = BTreeMap::new();
+        boxes_only_ws.insert("workstation".to_string(), ws);
+        let msg_only_ws = format_block_message(&cfg_ws, &res, &boxes_only_ws);
+        assert!(msg_only_ws.contains("box-run @class --push"));
+
+        // Case 4: empty boxes map.
+        let empty_boxes: BTreeMap<String, BoxConfig> = BTreeMap::new();
+        let msg_empty = format_block_message(&cfg_ws, &res, &empty_boxes);
+        assert!(msg_empty.contains("box-run @class --push"));
     }
 }
