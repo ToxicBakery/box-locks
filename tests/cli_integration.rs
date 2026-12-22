@@ -1124,3 +1124,140 @@ fn test_need_selection_and_what_if() {
         "stderr={wi_bad_err}"
     );
 }
+
+#[test]
+fn test_gpu_need_selection_what_if_and_status() {
+    let tmp = TestDir::new("gpu-need");
+    let conf = tmp.path.join("conf");
+    let state = tmp.path.join("state");
+    fs::create_dir_all(&conf).unwrap();
+    fs::create_dir_all(&state).unwrap();
+
+    fs::write(
+        conf.join("worker-01.conf"),
+        "transport=local\n\
+         os=linux\n\
+         slots=2\n\
+         mode=shared\n\
+         gpus=nvidia:24g\n",
+    )
+    .unwrap();
+    fs::write(
+        conf.join("worker-02.conf"),
+        "transport=local\n\
+         os=linux\n\
+         slots=2\n\
+         mode=shared\n\
+         gpus=none\n",
+    )
+    .unwrap();
+
+    let bin = bin_path();
+    let cdir = conf.to_string_lossy().to_string();
+    let sdir = state.to_string_lossy().to_string();
+    let envs = [
+        ("BOX_CONF_DIR", cdir.as_str()),
+        ("BOX_STATE_DIR", sdir.as_str()),
+        ("BOX_AGENT", "agent-a"),
+    ];
+
+    // box-run with --need gpu=nvidia runs on worker-01.
+    let run_ok = run_bin(
+        &bin,
+        &[
+            "box-run",
+            "--need",
+            "gpu=nvidia",
+            "--est",
+            "1m",
+            "-q",
+            "--",
+            "echo $BOX_NAME",
+        ],
+        &envs,
+        None,
+    );
+    assert_eq!(
+        run_ok.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&run_ok.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run_ok.stdout).trim(), "worker-01");
+
+    // box-run with --need gpu=amd exits 64 with refusal text.
+    let run_bad = run_bin(
+        &bin,
+        &["box-run", "--need", "gpu=amd", "--est", "1m", "--", "true"],
+        &envs,
+        None,
+    );
+    assert_eq!(run_bad.status.code(), Some(64));
+    let run_bad_err = String::from_utf8_lossy(&run_bad.stderr);
+    assert!(
+        run_bad_err.contains("no box satisfies --need gpu=amd"),
+        "stderr={run_bad_err}"
+    );
+
+    // box-queue --what-if --need vram=16g names worker-01.
+    let wi_ok = run_bin(
+        &bin,
+        &[
+            "box-queue",
+            "--what-if",
+            "--need",
+            "vram=16g",
+            "--est",
+            "5m",
+        ],
+        &envs,
+        None,
+    );
+    assert_eq!(
+        wi_ok.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&wi_ok.stderr)
+    );
+    let wi_ok_out = String::from_utf8_lossy(&wi_ok.stdout);
+    assert!(
+        wi_ok_out.contains("probable box worker-01"),
+        "stdout={wi_ok_out}"
+    );
+
+    // box-queue --what-if --need vram=32g exits 64.
+    let wi_bad = run_bin(
+        &bin,
+        &[
+            "box-queue",
+            "--what-if",
+            "--need",
+            "vram=32g",
+            "--est",
+            "5m",
+        ],
+        &envs,
+        None,
+    );
+    assert_eq!(wi_bad.status.code(), Some(64));
+
+    // box-status text shows gpus=nvidia:24g and gpus=none.
+    let st = run_bin(&bin, &["box-status"], &envs, None);
+    assert_eq!(st.status.code(), Some(0));
+    let st_text = String::from_utf8_lossy(&st.stdout);
+    assert!(st_text.contains("gpus=nvidia:24g"), "stdout={st_text}");
+    assert!(st_text.contains("gpus=none"), "stdout={st_text}");
+
+    // box-status --json includes both gpus values.
+    let st_json_out = run_bin(&bin, &["box-status", "--json"], &envs, None);
+    assert_eq!(st_json_out.status.code(), Some(0));
+    let st_json: Value = serde_json::from_slice(&st_json_out.stdout).expect("parse status json");
+    let boxes = st_json["boxes"].as_array().unwrap();
+    assert_eq!(boxes[0]["name"], "worker-01");
+    assert_eq!(
+        boxes[0]["gpus"],
+        serde_json::json!([{"index": 0, "type": "nvidia", "mem_gb": 24}])
+    );
+    assert_eq!(boxes[1]["name"], "worker-02");
+    assert_eq!(boxes[1]["gpus"], serde_json::json!([]));
+}

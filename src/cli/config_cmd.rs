@@ -240,6 +240,7 @@ fn format_config_show(boxes: &BTreeMap<String, BoxConfig>, qconf: &QueueConfig) 
             let mem_gb_text = cfg.mem_gb.map(|m| m.to_string()).unwrap_or_default();
             let slot_threads_text = cfg.slot_threads.map(|t| t.to_string()).unwrap_or_default();
             let slot_mem_gb_text = cfg.slot_mem_gb.map(|m| m.to_string()).unwrap_or_default();
+            let gpus_text = cfg.gpus_text().unwrap_or_default();
             lines.extend([
                 format!("box {}:", cfg.name),
                 format!("  name={}", cfg.name),
@@ -257,6 +258,7 @@ fn format_config_show(boxes: &BTreeMap<String, BoxConfig>, qconf: &QueueConfig) 
                 format!("  mem_gb={mem_gb_text}"),
                 format!("  slot_threads={slot_threads_text}"),
                 format!("  slot_mem_gb={slot_mem_gb_text}"),
+                format!("  gpus={gpus_text}"),
                 format!("  perf_epoch={}", cfg.perf_epoch),
                 format!("  light_max={}", cfg.light_max),
                 format!(
@@ -531,7 +533,12 @@ mod tests {
         worker.mem_gb = Some(64);
         worker.slot_threads = Some(8);
         worker.slot_mem_gb = Some(32);
+        worker.gpus = Some(config::parse_gpus("nvidia:24g").unwrap());
         boxes.insert("worker-01".to_string(), worker);
+
+        let mut worker2 = BoxConfig::default_for("worker-02");
+        worker2.gpus = Some(Vec::new());
+        boxes.insert("worker-02".to_string(), worker2);
 
         let workstation = BoxConfig::default_for("workstation");
         boxes.insert("workstation".to_string(), workstation);
@@ -554,6 +561,27 @@ mod tests {
              \x20 mem_gb=64\n\
              \x20 slot_threads=8\n\
              \x20 slot_mem_gb=32\n\
+             \x20 gpus=nvidia:24g\n\
+             \x20 perf_epoch="
+        ));
+        assert!(out.contains(
+            "box worker-02:\n\
+             \x20 name=worker-02\n\
+             \x20 ssh=worker-02\n\
+             \x20 hosts=worker-02\n\
+             \x20 class=worker-02\n\
+             \x20 tags=\n\
+             \x20 slots=2\n\
+             \x20 mode=off\n\
+             \x20 mode_until=\n\
+             \x20 mode_note=\n\
+             \x20 os=linux\n\
+             \x20 arch=\n\
+             \x20 threads=\n\
+             \x20 mem_gb=\n\
+             \x20 slot_threads=\n\
+             \x20 slot_mem_gb=\n\
+             \x20 gpus=none\n\
              \x20 perf_epoch="
         ));
         assert!(out.contains(
@@ -573,6 +601,7 @@ mod tests {
              \x20 mem_gb=\n\
              \x20 slot_threads=\n\
              \x20 slot_mem_gb=\n\
+             \x20 gpus=\n\
              \x20 perf_epoch="
         ));
     }

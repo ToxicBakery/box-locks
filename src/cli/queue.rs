@@ -71,6 +71,10 @@ Actions:
   set <id>            Set --limit-free (owner) or --est DUR (owner, or own queued).
 
 Options:
+  --need K=V[,K=V]     Require box facts: os, arch, mem (20g, 512m), threads,
+                       gpu (any, amd, nvidia, intel, apple), vram (16g).
+                       gpu and vram select a box. They do not reserve the GPU.
+                       Use it with a target, or alone to select from all boxes.
   -h, --help          Show this help text and exit.";
 
 #[derive(Debug, Clone, Default)]

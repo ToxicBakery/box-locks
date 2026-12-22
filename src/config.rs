@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::clock::parse_iso;
 use crate::duration::parse_duration;
 use crate::errors::{BoxError, BoxResult, EX_USAGE};
-use crate::model::{format_mem_mb, Need, Target};
+use crate::model::{Need, Target};
+pub use crate::model::size_text;
 
 const VALID_MODES: &[&str] = &["shared", "exclusive-only", "drain", "hold", "off"];
 const VALID_OS: &[&str] = &["linux", "darwin"];
@@ -231,6 +232,81 @@ pub fn normalize_arch(text: &str) -> Option<&'static str> {
     }
 }
 
+/// Parse a size: a positive integer with an optional unit g, gb, m, or mb (ignore case). A bare number is GB.
+/// Return the size in MB.
+pub fn parse_size_mb(text: &str) -> Result<u64, String> {
+    let low = text.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return Err(format!("bad size '{text}'"));
+    }
+    let (digits, mult) = if let Some(n) = low.strip_suffix("gb") {
+        (n, 1024u64)
+    } else if let Some(n) = low.strip_suffix('g') {
+        (n, 1024u64)
+    } else if let Some(n) = low.strip_suffix("mb") {
+        (n, 1u64)
+    } else if let Some(n) = low.strip_suffix('m') {
+        (n, 1u64)
+    } else {
+        (low.as_str(), 1024u64)
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("bad size '{text}'"));
+    }
+    let num: u64 = digits.parse().map_err(|_| format!("bad size '{text}'"))?;
+    if num == 0 {
+        return Err(format!("bad size '{text}'"));
+    }
+    num.checked_mul(mult)
+        .ok_or_else(|| format!("bad size '{text}'"))
+}
+
+/// One GPU of a box. The list order gives the GPU number, from 0.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GpuInfo {
+    pub kind: String,
+    pub mem_mb: Option<u64>,
+}
+
+pub const VALID_GPU_TYPES: &[&str] = &["amd", "nvidia", "intel", "apple"];
+
+/// Parse the value of the gpus key. "none" gives an empty list.
+pub fn parse_gpus(text: &str) -> Result<Vec<GpuInfo>, String> {
+    let trimmed = text.trim();
+    if trimmed.eq_ignore_ascii_case("none") {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for raw_item in text.split(',') {
+        let item = raw_item.trim();
+        if item.is_empty() {
+            return Err("empty GPU item".to_string());
+        }
+        let (raw_type, raw_size) = match item.split_once(':') {
+            Some((t, s)) => (t.trim(), Some(s.trim())),
+            None => (item, None),
+        };
+        let kind = raw_type.to_ascii_lowercase();
+        if kind == "none" {
+            return Err("'none' is valid only alone".to_string());
+        }
+        if !VALID_GPU_TYPES.contains(&kind.as_str()) {
+            return Err(format!(
+                "unknown GPU type '{raw_type}' (use amd, nvidia, intel, or apple)"
+            ));
+        }
+        let mem_mb = match raw_size {
+            None => None,
+            Some(s) => Some(
+                parse_size_mb(s)
+                    .map_err(|_| format!("bad GPU size '{s}' (for example 16g)"))?,
+            ),
+        };
+        out.push(GpuInfo { kind, mem_mb });
+    }
+    Ok(out)
+}
+
 /// Configuration of one compute box.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoxConfig {
@@ -249,6 +325,7 @@ pub struct BoxConfig {
     pub mem_gb: Option<u64>,
     pub slot_threads: Option<usize>,
     pub slot_mem_gb: Option<u64>,
+    pub gpus: Option<Vec<GpuInfo>>,
     pub perf_epoch: String,
     pub light_max: usize,
     pub light_rate_count: Option<usize>,
@@ -293,6 +370,7 @@ impl BoxConfig {
             mem_gb: None,
             slot_threads: None,
             slot_mem_gb: None,
+            gpus: None,
             perf_epoch: String::new(),
             light_max: 3,
             light_rate_count: None,
@@ -406,6 +484,22 @@ impl BoxConfig {
         })
     }
 
+    /// Return the short text of the GPUs of the box, or None when gpus is not set.
+    pub fn gpus_text(&self) -> Option<String> {
+        let list = self.gpus.as_ref()?;
+        if list.is_empty() {
+            return Some("none".to_string());
+        }
+        let items: Vec<String> = list
+            .iter()
+            .map(|g| match g.mem_mb {
+                Some(mb) => format!("{}:{}", g.kind, size_text(mb)),
+                None => g.kind.clone(),
+            })
+            .collect();
+        Some(items.join(","))
+    }
+
     /// Return one line of facts for people and agents.
     pub fn facts_text(&self) -> String {
         let mut parts = vec![format!("os={}", self.os)];
@@ -420,6 +514,11 @@ impl BoxConfig {
             (Some(t), None) => parts.push(format!("slot={t}t")),
             (None, Some(m)) => parts.push(format!("slot={m}G")),
             (None, None) => {}
+        }
+        if self.gpus.as_ref().is_some_and(|list| !list.is_empty()) {
+            if let Some(text) = self.gpus_text() {
+                parts.push(format!("gpus={text}"));
+            }
         }
         parts.join(" ")
     }
@@ -624,6 +723,14 @@ fn load_one_box(path: &Path) -> BoxConfig {
         }
     }
 
+    let mut gpus = None;
+    if let Some(v) = kv.get("gpus").filter(|s| !s.is_empty()) {
+        match parse_gpus(v) {
+            Ok(list) => gpus = Some(list),
+            Err(err) => problems.push(format!("{name}: bad gpus value '{v}': {err}")),
+        }
+    }
+
     let perf_epoch = kv.get("perf_epoch").cloned().unwrap_or_default();
 
     let mut light_max = 3usize;
@@ -784,6 +891,7 @@ fn load_one_box(path: &Path) -> BoxConfig {
         "mem_gb",
         "slot_threads",
         "slot_mem_gb",
+        "gpus",
         "perf_epoch",
         "light_max",
         "light_rate",
@@ -826,6 +934,7 @@ fn load_one_box(path: &Path) -> BoxConfig {
         mem_gb,
         slot_threads,
         slot_mem_gb,
+        gpus,
         perf_epoch,
         light_max,
         light_rate_count,
@@ -1305,32 +1414,6 @@ pub fn drain_refusal(
     Some(drain_message(&cands, boxes))
 }
 
-fn parse_need_mem(val: &str) -> Option<u64> {
-    let low = val.trim().to_ascii_lowercase();
-    if low.is_empty() {
-        return None;
-    }
-    let (digits, mult) = if let Some(n) = low.strip_suffix("gb") {
-        (n, 1024u64)
-    } else if let Some(n) = low.strip_suffix('g') {
-        (n, 1024u64)
-    } else if let Some(n) = low.strip_suffix("mb") {
-        (n, 1u64)
-    } else if let Some(n) = low.strip_suffix('m') {
-        (n, 1u64)
-    } else {
-        (low.as_str(), 1024u64)
-    };
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let num: u64 = digits.parse().ok()?;
-    if num == 0 {
-        return None;
-    }
-    num.checked_mul(mult)
-}
-
 /// Parse the values of each --need option into one Need.
 pub fn parse_need(specs: &[String]) -> BoxResult<Need> {
     let mut need = Need::default();
@@ -1377,7 +1460,7 @@ pub fn parse_need(specs: &[String]) -> BoxResult<Need> {
                     }
                 }
                 "mem" => {
-                    let Some(mb) = parse_need_mem(val) else {
+                    let Ok(mb) = parse_size_mb(val) else {
                         return Err(BoxError::usage(format!(
                             "bad --need value 'mem={val}' (for example 20g or 512m)"
                         )));
@@ -1409,9 +1492,38 @@ pub fn parse_need(specs: &[String]) -> BoxResult<Need> {
                         need.threads = Some(count);
                     }
                 }
+                "gpu" => {
+                    let low = val.to_ascii_lowercase();
+                    if low != "any" && !VALID_GPU_TYPES.contains(&low.as_str()) {
+                        return Err(BoxError::usage(format!(
+                            "bad --need value 'gpu={val}' (use any, amd, nvidia, intel, or apple)"
+                        )));
+                    }
+                    if let Some(ref prev) = need.gpu {
+                        if prev != &low {
+                            return Err(BoxError::usage("--need gives 'gpu' two times"));
+                        }
+                    } else {
+                        need.gpu = Some(low);
+                    }
+                }
+                "vram" => {
+                    let Ok(mb) = parse_size_mb(val) else {
+                        return Err(BoxError::usage(format!(
+                            "bad --need value 'vram={val}' (for example 16g)"
+                        )));
+                    };
+                    if let Some(prev) = need.vram_mb {
+                        if prev != mb {
+                            return Err(BoxError::usage("--need gives 'vram' two times"));
+                        }
+                    } else {
+                        need.vram_mb = Some(mb);
+                    }
+                }
                 _ => {
                     return Err(BoxError::usage(format!(
-                        "bad --need key '{key}' (use os, arch, mem, or threads)"
+                        "bad --need key '{key}' (use os, arch, mem, threads, gpu, or vram)"
                     )));
                 }
             }
@@ -1472,15 +1584,15 @@ pub fn need_miss(need: &Need, box_cfg: &BoxConfig, kind: &str, slots: usize) -> 
                 return Some(format!(
                     "{}: memory is not known (need {})",
                     box_cfg.name,
-                    format_mem_mb(want)
+                    size_text(want)
                 ));
             }
             Some(have) if have < want => {
                 return Some(format!(
                     "{}: gives {} memory to this job (need {})",
                     box_cfg.name,
-                    format_mem_mb(have),
-                    format_mem_mb(want)
+                    size_text(have),
+                    size_text(want)
                 ));
             }
             _ => {}
@@ -1501,6 +1613,56 @@ pub fn need_miss(need: &Need, box_cfg: &BoxConfig, kind: &str, slots: usize) -> 
                 ));
             }
             _ => {}
+        }
+    }
+    if need.gpu.is_some() || need.vram_mb.is_some() {
+        let mut want_parts = Vec::new();
+        if let Some(ref g) = need.gpu {
+            want_parts.push(format!("gpu={g}"));
+        }
+        if let Some(v) = need.vram_mb {
+            want_parts.push(format!("vram={}", size_text(v)));
+        }
+        let want = want_parts.join(",");
+
+        let Some(ref gpus) = box_cfg.gpus else {
+            return Some(format!(
+                "{}: GPUs are not known (need {want})",
+                box_cfg.name
+            ));
+        };
+        if gpus.is_empty() {
+            return Some(format!("{}: has no GPU (need {want})", box_cfg.name));
+        }
+        let type_matches = |g: &GpuInfo| -> bool {
+            match need.gpu.as_deref() {
+                None | Some("any") => true,
+                Some(req) => g.kind == req,
+            }
+        };
+        let satisfied = gpus.iter().any(|g| {
+            type_matches(g)
+                && match need.vram_mb {
+                    None => true,
+                    Some(v) => g.mem_mb.is_some_and(|m| m >= v),
+                }
+        });
+        if !satisfied {
+            let has_text = box_cfg.gpus_text().unwrap_or_default();
+            let unknown_vram = need.vram_mb.is_some()
+                && gpus
+                    .iter()
+                    .any(|g| type_matches(g) && g.mem_mb.is_none());
+            if unknown_vram {
+                return Some(format!(
+                    "{}: GPU memory is not known (need {want}; has {has_text})",
+                    box_cfg.name
+                ));
+            }
+            return Some(format!(
+                "{}: no GPU satisfies the need (need {want}; has {has_text})",
+                box_cfg.name
+            ));
         }
     }
     None
@@ -2151,6 +2313,7 @@ mod tests {
                 arch: Some("x86_64".to_string()),
                 mem_mb: Some(20480),
                 threads: None,
+                ..Need::default()
             }
         );
 
@@ -2163,6 +2326,7 @@ mod tests {
                 arch: Some("arm64".to_string()),
                 mem_mb: None,
                 threads: Some(8),
+                ..Need::default()
             }
         );
 
@@ -2193,6 +2357,30 @@ mod tests {
         assert_eq!(same_repeat.mem_mb, Some(4096));
         assert_eq!(same_repeat.threads, Some(4));
 
+        assert_eq!(
+            parse_need(&["gpu=nvidia".to_string()]).unwrap().gpu.as_deref(),
+            Some("nvidia")
+        );
+        assert_eq!(
+            parse_need(&["gpu=ANY".to_string()]).unwrap().gpu.as_deref(),
+            Some("any")
+        );
+        assert_eq!(
+            parse_need(&["vram=16g".to_string()]).unwrap().vram_mb,
+            Some(16384)
+        );
+        let gpu_vram = parse_need(&["gpu=nvidia,vram=16g".to_string()]).unwrap();
+        assert_eq!(gpu_vram.gpu.as_deref(), Some("nvidia"));
+        assert_eq!(gpu_vram.vram_mb, Some(16384));
+
+        let same_gpu_repeat = parse_need(&[
+            "gpu=NVIDIA,vram=16g".to_string(),
+            "gpu=nvidia,vram=16384m".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(same_gpu_repeat.gpu.as_deref(), Some("nvidia"));
+        assert_eq!(same_gpu_repeat.vram_mb, Some(16384));
+
         let bad_cases = [
             (vec!["".to_string()], "bad --need item '' (use KEY=VALUE)"),
             (
@@ -2204,8 +2392,8 @@ mod tests {
                 "bad --need item 'linux' (use KEY=VALUE)",
             ),
             (
-                vec!["gpu=1".to_string()],
-                "bad --need key 'gpu' (use os, arch, mem, or threads)",
+                vec!["disk=1".to_string()],
+                "bad --need key 'disk' (use os, arch, mem, threads, gpu, or vram)",
             ),
             (
                 vec!["os=bsd".to_string()],
@@ -2244,6 +2432,18 @@ mod tests {
                 "bad --need value 'threads=abc'",
             ),
             (
+                vec!["gpu=voodoo".to_string()],
+                "bad --need value 'gpu=voodoo' (use any, amd, nvidia, intel, or apple)",
+            ),
+            (
+                vec!["vram=big".to_string()],
+                "bad --need value 'vram=big' (for example 16g)",
+            ),
+            (
+                vec!["vram=0".to_string()],
+                "bad --need value 'vram=0' (for example 16g)",
+            ),
+            (
                 vec!["os=linux".to_string(), "os=darwin".to_string()],
                 "--need gives 'os' two times",
             ),
@@ -2258,6 +2458,14 @@ mod tests {
             (
                 vec!["threads=4".to_string(), "threads=8".to_string()],
                 "--need gives 'threads' two times",
+            ),
+            (
+                vec!["gpu=amd".to_string(), "gpu=nvidia".to_string()],
+                "--need gives 'gpu' two times",
+            ),
+            (
+                vec!["vram=8g".to_string(), "vram=16g".to_string()],
+                "--need gives 'vram' two times",
             ),
         ];
         for (specs, want_msg) in bad_cases {
@@ -2368,11 +2576,261 @@ mod tests {
             arch: Some("x86_64".to_string()),
             mem_mb: Some(16 * 1024),
             threads: Some(8),
+            ..Need::default()
         };
         assert_eq!(need_miss(&n_ok, &worker, "shared", 1), None);
 
         // Empty need on a box with no facts.
         assert_eq!(need_miss(&Need::default(), &bare, "shared", 1), None);
+    }
+
+    #[test]
+    fn test_parse_size_mb_and_size_text() {
+        assert_eq!(parse_size_mb("20g"), Ok(20 * 1024));
+        assert_eq!(parse_size_mb("20GB"), Ok(20 * 1024));
+        assert_eq!(parse_size_mb("512m"), Ok(512));
+        assert_eq!(parse_size_mb("512MB"), Ok(512));
+        assert_eq!(parse_size_mb("4"), Ok(4 * 1024));
+        assert_eq!(parse_size_mb(" 16G "), Ok(16 * 1024));
+
+        assert!(parse_size_mb("0").is_err());
+        assert!(parse_size_mb("abc").is_err());
+        assert!(parse_size_mb("1.5g").is_err());
+        assert!(parse_size_mb("").is_err());
+
+        assert_eq!(size_text(20 * 1024), "20g");
+        assert_eq!(size_text(512), "512m");
+        assert_eq!(size_text(1536), "1536m");
+    }
+
+    #[test]
+    fn test_parse_gpus() {
+        assert_eq!(
+            parse_gpus("nvidia:24g").unwrap(),
+            vec![GpuInfo {
+                kind: "nvidia".to_string(),
+                mem_mb: Some(24 * 1024),
+            }]
+        );
+        assert_eq!(
+            parse_gpus("AMD:16g, nvidia:24g").unwrap(),
+            vec![
+                GpuInfo {
+                    kind: "amd".to_string(),
+                    mem_mb: Some(16 * 1024),
+                },
+                GpuInfo {
+                    kind: "nvidia".to_string(),
+                    mem_mb: Some(24 * 1024),
+                },
+            ]
+        );
+        assert_eq!(parse_gpus("none").unwrap(), Vec::<GpuInfo>::new());
+        assert_eq!(parse_gpus("NONE").unwrap(), Vec::<GpuInfo>::new());
+        assert_eq!(
+            parse_gpus("intel").unwrap(),
+            vec![GpuInfo {
+                kind: "intel".to_string(),
+                mem_mb: None,
+            }]
+        );
+        assert_eq!(
+            parse_gpus("nvidia:12g,nvidia:12g").unwrap().len(),
+            2
+        );
+
+        let err_type = parse_gpus("voodoo:4g").unwrap_err();
+        assert_eq!(
+            err_type,
+            "unknown GPU type 'voodoo' (use amd, nvidia, intel, or apple)"
+        );
+        let err_size = parse_gpus("nvidia:big").unwrap_err();
+        assert_eq!(err_size, "bad GPU size 'big' (for example 16g)");
+        assert!(parse_gpus("none,amd").is_err());
+        assert!(parse_gpus("amd,").is_err());
+        assert!(parse_gpus("").is_err());
+    }
+
+    #[test]
+    fn test_load_one_box_gpus() {
+        let dir = temp_dir("box-gpus");
+        fs::write(
+            dir.join("worker-01.conf"),
+            "ssh=worker-01\nhosts=worker-01\nmode=shared\nslots=2\ngpus=amd:16g,nvidia:24g\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("worker-02.conf"),
+            "ssh=worker-02\nhosts=worker-02\nmode=shared\nslots=2\ngpus=none\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("workstation.conf"),
+            "ssh=workstation\nhosts=workstation\nmode=shared\nslots=2\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("macos-01.conf"),
+            "ssh=macos-01\nhosts=macos-01\nmode=shared\nslots=2\ngpus=voodoo:4g\n",
+        )
+        .unwrap();
+
+        let boxes = load_boxes(&dir);
+
+        let w1 = &boxes["worker-01"];
+        assert_eq!(
+            w1.gpus,
+            Some(vec![
+                GpuInfo {
+                    kind: "amd".to_string(),
+                    mem_mb: Some(16 * 1024),
+                },
+                GpuInfo {
+                    kind: "nvidia".to_string(),
+                    mem_mb: Some(24 * 1024),
+                },
+            ])
+        );
+        assert!(w1.problems.is_empty());
+        assert!(w1.extra.is_empty());
+
+        let w2 = &boxes["worker-02"];
+        assert_eq!(w2.gpus, Some(Vec::new()));
+        assert!(w2.problems.is_empty());
+
+        let ws = &boxes["workstation"];
+        assert_eq!(ws.gpus, None);
+        assert!(ws.problems.is_empty());
+
+        let bad = &boxes["macos-01"];
+        assert_eq!(bad.gpus, None);
+        assert!(bad.problems.iter().any(|p| p.contains("macos-01: bad gpus value 'voodoo:4g':")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_gpus_text_and_facts_text() {
+        let mut with_list = BoxConfig::default_for("worker-01");
+        with_list.arch = "x86_64".to_string();
+        with_list.gpus = Some(parse_gpus("amd:16g,nvidia:24g").unwrap());
+        assert_eq!(
+            with_list.gpus_text().as_deref(),
+            Some("amd:16g,nvidia:24g")
+        );
+        assert_eq!(
+            with_list.facts_text(),
+            "os=linux arch=x86_64 gpus=amd:16g,nvidia:24g"
+        );
+
+        let mut no_size = BoxConfig::default_for("worker-02");
+        no_size.gpus = Some(parse_gpus("intel").unwrap());
+        assert_eq!(no_size.gpus_text().as_deref(), Some("intel"));
+        assert_eq!(no_size.facts_text(), "os=linux gpus=intel");
+
+        let mut none_gpu = BoxConfig::default_for("workstation");
+        none_gpu.gpus = Some(Vec::new());
+        assert_eq!(none_gpu.gpus_text().as_deref(), Some("none"));
+        assert_eq!(none_gpu.facts_text(), "os=linux");
+
+        let unknown = BoxConfig::default_for("macos-01");
+        assert_eq!(unknown.gpus_text(), None);
+        assert_eq!(unknown.facts_text(), "os=linux");
+    }
+
+    #[test]
+    fn test_need_miss_with_gpus() {
+        let mut unknown = BoxConfig::default_for("workstation");
+        unknown.gpus = None;
+
+        let mut no_gpu = BoxConfig::default_for("worker-02");
+        no_gpu.gpus = Some(Vec::new());
+
+        let mut mixed = BoxConfig::default_for("worker-01");
+        mixed.slots = 4;
+        mixed.gpus = Some(parse_gpus("amd:24g,nvidia:8g").unwrap());
+
+        let mut pair_12g = BoxConfig::default_for("worker-01");
+        pair_12g.gpus = Some(parse_gpus("nvidia:12g,nvidia:12g").unwrap());
+
+        let mut intel_only = BoxConfig::default_for("macos-01");
+        intel_only.gpus = Some(parse_gpus("intel").unwrap());
+
+        // 1. Box has unknown GPUs.
+        let n_any = Need {
+            gpu: Some("any".to_string()),
+            ..Need::default()
+        };
+        assert_eq!(
+            need_miss(&n_any, &unknown, "shared", 1).as_deref(),
+            Some("workstation: GPUs are not known (need gpu=any)")
+        );
+
+        // 2. Box has gpus=none.
+        let n_nv = Need {
+            gpu: Some("nvidia".to_string()),
+            ..Need::default()
+        };
+        assert_eq!(
+            need_miss(&n_nv, &no_gpu, "shared", 1).as_deref(),
+            Some("worker-02: has no GPU (need gpu=nvidia)")
+        );
+
+        // 3. gpu=any passes on any box with at least one GPU.
+        assert_eq!(need_miss(&n_any, &mixed, "shared", 1), None);
+        assert_eq!(need_miss(&n_any, &intel_only, "shared", 1), None);
+
+        // 4. Single GPU must satisfy both type and vram; do not sum two GPUs or scale by slots.
+        let n_nv_16 = Need {
+            gpu: Some("nvidia".to_string()),
+            vram_mb: Some(16 * 1024),
+            ..Need::default()
+        };
+        assert_eq!(
+            need_miss(&n_nv_16, &mixed, "shared", 1).as_deref(),
+            Some(
+                "worker-01: no GPU satisfies the need (need gpu=nvidia,vram=16g; has amd:24g,nvidia:8g)"
+            )
+        );
+        assert_eq!(
+            need_miss(&n_nv_16, &mixed, "exclusive", 0).as_deref(),
+            Some(
+                "worker-01: no GPU satisfies the need (need gpu=nvidia,vram=16g; has amd:24g,nvidia:8g)"
+            )
+        );
+        let n_vram_16 = Need {
+            vram_mb: Some(16 * 1024),
+            ..Need::default()
+        };
+        assert_eq!(
+            need_miss(&n_vram_16, &pair_12g, "shared", 2).as_deref(),
+            Some(
+                "worker-01: no GPU satisfies the need (need vram=16g; has nvidia:12g,nvidia:12g)"
+            )
+        );
+        let n_amd_24 = Need {
+            gpu: Some("amd".to_string()),
+            vram_mb: Some(24 * 1024),
+            ..Need::default()
+        };
+        assert_eq!(need_miss(&n_amd_24, &mixed, "shared", 1), None);
+        assert_eq!(need_miss(&n_amd_24, &mixed, "exclusive", 0), None);
+
+        // 5. GPU memory is not known when a GPU of the needed type has no size.
+        assert_eq!(
+            need_miss(&n_vram_16, &intel_only, "shared", 1).as_deref(),
+            Some("macos-01: GPU memory is not known (need vram=16g; has intel)")
+        );
+
+        // 6. Wrong GPU type gives no-GPU-satisfies message.
+        let n_apple = Need {
+            gpu: Some("apple".to_string()),
+            ..Need::default()
+        };
+        assert_eq!(
+            need_miss(&n_apple, &mixed, "shared", 1).as_deref(),
+            Some("worker-01: no GPU satisfies the need (need gpu=apple; has amd:24g,nvidia:8g)")
+        );
     }
 
     fn pool_boxes() -> BTreeMap<String, BoxConfig> {

@@ -437,6 +437,27 @@ pub fn queue_json(s: &Snapshot) -> Value {
                 .map(Value::from)
                 .unwrap_or(Value::Null),
         );
+        let gpus_val = match &box_cfg.gpus {
+            None => Value::Null,
+            Some(list) => Value::Array(
+                list.iter()
+                    .enumerate()
+                    .map(|(idx, g)| {
+                        let mut gmap = Map::new();
+                        gmap.insert("index".to_string(), Value::from(idx as u64));
+                        gmap.insert("type".to_string(), Value::String(g.kind.clone()));
+                        let mem_val = match g.mem_mb {
+                            None => Value::Null,
+                            Some(mb) if mb.is_multiple_of(1024) => Value::from(mb / 1024),
+                            Some(mb) => Value::from((mb as f64) / 1024.0),
+                        };
+                        gmap.insert("mem_gb".to_string(), mem_val);
+                        Value::Object(gmap)
+                    })
+                    .collect(),
+            ),
+        };
+        bmap.insert("gpus".to_string(), gpus_val);
         bmap.insert("mode".to_string(), Value::String(box_cfg.mode.clone()));
         bmap.insert("mode_until".to_string(), opt_iso_val(box_cfg.mode_until));
         bmap.insert(
@@ -510,6 +531,9 @@ fn format_box_header(box_cfg: &BoxConfig, now: f64) -> String {
         parts.push(format!("tags={}", box_cfg.tags.join(",")));
     }
     parts.push(box_cfg.facts_text());
+    if box_cfg.gpus.as_ref().is_some_and(Vec::is_empty) {
+        parts.push("gpus=none".to_string());
+    }
     if !box_cfg.perf_epoch.is_empty() {
         parts.push(format!("epoch={}", box_cfg.perf_epoch));
     }
@@ -1090,6 +1114,41 @@ mod tests {
     }
 
     #[test]
+    fn test_format_box_header_gpus() {
+        let mut with_gpus = BoxConfig::default_for("worker-01");
+        with_gpus.mode = "shared".to_string();
+        with_gpus.slots = 2;
+        with_gpus.cls = "worker".to_string();
+        with_gpus.gpus = Some(config::parse_gpus("amd:16g,nvidia:24g").unwrap());
+        with_gpus.perf_epoch = "2026-12-22".to_string();
+        assert_eq!(
+            format_box_header(&with_gpus, 1000.0),
+            "worker-01: mode=shared slots=2 class=worker os=linux gpus=amd:16g,nvidia:24g epoch=2026-12-22"
+        );
+
+        let mut no_gpus = BoxConfig::default_for("worker-02");
+        no_gpus.mode = "shared".to_string();
+        no_gpus.slots = 2;
+        no_gpus.cls = "worker".to_string();
+        no_gpus.gpus = Some(Vec::new());
+        no_gpus.perf_epoch = "2026-12-22".to_string();
+        assert_eq!(
+            format_box_header(&no_gpus, 1000.0),
+            "worker-02: mode=shared slots=2 class=worker os=linux gpus=none epoch=2026-12-22"
+        );
+
+        let mut unknown = BoxConfig::default_for("workstation");
+        unknown.mode = "shared".to_string();
+        unknown.slots = 2;
+        unknown.cls = "workstation".to_string();
+        unknown.gpus = None;
+        assert_eq!(
+            format_box_header(&unknown, 1000.0),
+            "workstation: mode=shared slots=2 class=workstation os=linux"
+        );
+    }
+
+    #[test]
     fn test_queue_json_box_facts() {
         let mut w1 = BoxConfig::default_for("worker-01");
         w1.mode = "shared".to_string();
@@ -1143,5 +1202,55 @@ mod tests {
         assert!(b2["threads"].is_null());
         assert!(b2["slot_threads"].is_null());
         assert!(b2["slot_mem_gb"].is_null());
+        assert!(b2["gpus"].is_null());
+    }
+
+    #[test]
+    fn test_queue_json_box_gpus() {
+        let mut w1 = BoxConfig::default_for("worker-01");
+        w1.gpus = Some(config::parse_gpus("amd:16g,nvidia:1536m,intel").unwrap());
+
+        let mut w2 = BoxConfig::default_for("worker-02");
+        w2.gpus = Some(Vec::new());
+
+        let ws = BoxConfig::default_for("workstation");
+
+        let mut boxes = BTreeMap::new();
+        boxes.insert("worker-01".to_string(), w1);
+        boxes.insert("worker-02".to_string(), w2);
+        boxes.insert("workstation".to_string(), ws);
+
+        let snap = Snapshot {
+            now: 1_700_000_000.0,
+            boxes,
+            qconf: QueueConfig::default(),
+            state: QueueState::default(),
+            running: Vec::new(),
+            plan: Plan::default(),
+            slots: BTreeMap::new(),
+            light: BTreeMap::new(),
+            light_stats: BTreeMap::new(),
+            copies: BTreeMap::new(),
+        };
+
+        let val = queue_json(&snap);
+        let box_arr = val["boxes"].as_array().unwrap();
+        assert_eq!(box_arr.len(), 3);
+
+        assert_eq!(box_arr[0]["name"], "worker-01");
+        assert_eq!(
+            box_arr[0]["gpus"],
+            serde_json::json!([
+                {"index": 0, "type": "amd", "mem_gb": 16},
+                {"index": 1, "type": "nvidia", "mem_gb": 1.5},
+                {"index": 2, "type": "intel", "mem_gb": null}
+            ])
+        );
+
+        assert_eq!(box_arr[1]["name"], "worker-02");
+        assert_eq!(box_arr[1]["gpus"], serde_json::json!([]));
+
+        assert_eq!(box_arr[2]["name"], "workstation");
+        assert!(box_arr[2]["gpus"].is_null());
     }
 }

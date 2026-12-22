@@ -113,12 +113,12 @@ fn collect_extra(data: &Map<String, Value>, known: &[&str]) -> Map<String, Value
     extra
 }
 
-/// Format memory in MB as "<N>g" when a multiple of 1024 MB, else "<N>m".
-pub fn format_mem_mb(mem_mb: u64) -> String {
-    if mem_mb.is_multiple_of(1024) {
-        format!("{}g", mem_mb / 1024)
+/// Return the short text of a size: "<N>g" for a multiple of 1024 MB, else "<N>m".
+pub fn size_text(mb: u64) -> String {
+    if mb.is_multiple_of(1024) {
+        format!("{}g", mb / 1024)
     } else {
-        format!("{mem_mb}m")
+        format!("{mb}m")
     }
 }
 
@@ -129,6 +129,8 @@ pub struct Need {
     pub arch: Option<String>,
     pub mem_mb: Option<u64>,
     pub threads: Option<usize>,
+    pub gpu: Option<String>,
+    pub vram_mb: Option<u64>,
 }
 
 impl Need {
@@ -137,6 +139,8 @@ impl Need {
             && self.arch.is_none()
             && self.mem_mb.is_none()
             && self.threads.is_none()
+            && self.gpu.is_none()
+            && self.vram_mb.is_none()
     }
 
     pub fn text(&self) -> String {
@@ -148,10 +152,16 @@ impl Need {
             parts.push(format!("arch={arch}"));
         }
         if let Some(mem_mb) = self.mem_mb {
-            parts.push(format!("mem={}", format_mem_mb(mem_mb)));
+            parts.push(format!("mem={}", size_text(mem_mb)));
         }
         if let Some(threads) = self.threads {
             parts.push(format!("threads={threads}"));
+        }
+        if let Some(ref gpu) = self.gpu {
+            parts.push(format!("gpu={gpu}"));
+        }
+        if let Some(vram_mb) = self.vram_mb {
+            parts.push(format!("vram={}", size_text(vram_mb)));
         }
         parts.join(",")
     }
@@ -169,6 +179,12 @@ impl Need {
         }
         if let Some(threads) = self.threads {
             out.insert("threads".to_string(), Value::from(threads as u64));
+        }
+        if let Some(ref gpu) = self.gpu {
+            out.insert("gpu".to_string(), Value::String(gpu.clone()));
+        }
+        if let Some(vram_mb) = self.vram_mb {
+            out.insert("vram_mb".to_string(), Value::from(vram_mb));
         }
         Value::Object(out)
     }
@@ -188,11 +204,18 @@ impl Need {
                     .map_err(|_| "key 'threads' out of range".to_string())?,
             ),
         };
+        let gpu = as_opt_str(data.get("gpu"), "gpu")?;
+        let vram_mb = match data.get("vram_mb") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(as_u64(v, "vram_mb")?),
+        };
         Ok(Self {
             os,
             arch,
             mem_mb,
             threads,
+            gpu,
+            vram_mb,
         })
     }
 }
@@ -790,14 +813,33 @@ mod tests {
         assert!(!only_threads.is_empty());
         assert_eq!(only_threads.text(), "threads=8");
 
+        let only_gpu = Need {
+            gpu: Some("nvidia".to_string()),
+            ..Need::default()
+        };
+        assert!(!only_gpu.is_empty());
+        assert_eq!(only_gpu.text(), "gpu=nvidia");
+
+        let only_vram = Need {
+            vram_mb: Some(16384),
+            ..Need::default()
+        };
+        assert!(!only_vram.is_empty());
+        assert_eq!(only_vram.text(), "vram=16g");
+
         let all = Need {
             os: Some("darwin".to_string()),
             arch: Some("arm64".to_string()),
             mem_mb: Some(20480),
             threads: Some(4),
+            gpu: Some("apple".to_string()),
+            vram_mb: Some(512),
         };
         assert!(!all.is_empty());
-        assert_eq!(all.text(), "os=darwin,arch=arm64,mem=20g,threads=4");
+        assert_eq!(
+            all.text(),
+            "os=darwin,arch=arm64,mem=20g,threads=4,gpu=apple,vram=512m"
+        );
     }
 
     #[test]
@@ -807,6 +849,7 @@ mod tests {
             arch: Some("x86_64".to_string()),
             mem_mb: Some(20480),
             threads: Some(8),
+            ..Need::default()
         };
         let encoded = full.to_json();
         assert_eq!(
@@ -835,6 +878,111 @@ mod tests {
         assert!(Need::from_json(&json!({"mem_mb": -1})).is_err());
         assert!(Need::from_json(&json!({"threads": true})).is_err());
         assert!(Need::from_json(&json!({"threads": -2})).is_err());
+        assert!(Need::from_json(&json!({"gpu": 1})).is_err());
+        assert!(Need::from_json(&json!({"vram_mb": "16g"})).is_err());
+        assert!(Need::from_json(&json!({"vram_mb": true})).is_err());
+        assert!(Need::from_json(&json!({"vram_mb": -1})).is_err());
+    }
+
+    #[test]
+    fn test_need_and_target_gpu_json_round_trip_and_compat() {
+        let with_gpu = Need {
+            os: Some("linux".to_string()),
+            gpu: Some("nvidia".to_string()),
+            vram_mb: Some(16384),
+            ..Need::default()
+        };
+        let need_json = with_gpu.to_json();
+        assert_eq!(
+            need_json,
+            json!({"os": "linux", "gpu": "nvidia", "vram_mb": 16384})
+        );
+        assert_eq!(Need::from_json(&need_json).unwrap(), with_gpu);
+
+        let target = Target {
+            boxes: None,
+            cls: Some("worker".to_string()),
+            tags: vec![],
+            need: with_gpu.clone(),
+            extra: Map::new(),
+        };
+        let target_json = target.to_json();
+        assert_eq!(
+            target_json["need"],
+            json!({"os": "linux", "gpu": "nvidia", "vram_mb": 16384})
+        );
+        assert_eq!(Target::from_json(&target_json).unwrap(), target);
+        assert_eq!(
+            target.text(),
+            "@worker need(os=linux,gpu=nvidia,vram=16g)"
+        );
+
+        // Old Need JSON with no gpu or vram_mb key loads with None.
+        let old_need = Need::from_json(&json!({"arch": "x86_64", "mem_mb": 20480})).unwrap();
+        assert_eq!(old_need.arch.as_deref(), Some("x86_64"));
+        assert_eq!(old_need.mem_mb, Some(20480));
+        assert_eq!(old_need.gpu, None);
+        assert_eq!(old_need.vram_mb, None);
+
+        // Old Target JSON with no need key loads with empty Need.
+        let old_target =
+            Target::from_json(&json!({"boxes": ["worker-01"], "class": null, "tags": []}))
+                .unwrap();
+        assert!(old_target.need.is_empty());
+
+        // Full QueueState JSON from before this task loads with no error.
+        let old_state_json = json!({
+            "version": 1,
+            "next_seq": 3,
+            "reset_epoch": 0,
+            "requests": [
+                {
+                    "id": "q1",
+                    "seq": 1,
+                    "agent": "a1",
+                    "label": "build",
+                    "kind": "shared",
+                    "slots": 1,
+                    "est_s": 600,
+                    "hard_s": 1200,
+                    "target": {
+                        "boxes": null,
+                        "class": "worker",
+                        "tags": [],
+                        "need": {"arch": "x86_64", "mem_mb": 20480}
+                    },
+                    "pid": 100,
+                    "pid_start": 10,
+                    "cwd": "/tmp",
+                    "cmd": "true",
+                    "submitted": "2026-12-14T10:00:00+00:00",
+                    "heartbeat": "2026-12-14T10:00:05+00:00"
+                },
+                {
+                    "id": "q2",
+                    "seq": 2,
+                    "agent": "a2",
+                    "label": "test",
+                    "kind": "shared",
+                    "slots": 1,
+                    "est_s": 300,
+                    "hard_s": 900,
+                    "target": {"boxes": ["worker-02"], "class": null, "tags": []},
+                    "pid": 101,
+                    "pid_start": 11,
+                    "cwd": "/tmp",
+                    "cmd": "true",
+                    "submitted": "2026-12-14T10:01:00+00:00",
+                    "heartbeat": "2026-12-14T10:01:05+00:00"
+                }
+            ],
+            "tombstones": []
+        });
+        let loaded = QueueState::from_json(&old_state_json).unwrap();
+        assert_eq!(loaded.requests.len(), 2);
+        assert_eq!(loaded.requests[0].target.need.gpu, None);
+        assert_eq!(loaded.requests[0].target.need.vram_mb, None);
+        assert!(loaded.requests[1].target.need.is_empty());
     }
 
     #[test]

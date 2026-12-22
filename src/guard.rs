@@ -1740,4 +1740,50 @@ mod tests {
         let msg_empty = format_block_message(&cfg_ws, &res, &empty_boxes);
         assert!(msg_empty.contains("box-run @class --push"));
     }
+
+    #[test]
+    fn test_format_block_message_gpus_facts_line() {
+        let cfg = test_cfg("off");
+        let res = GuardResult {
+            blocked: true,
+            reason: "a direct ssh, scp, or rsync to a compute box".to_string(),
+            hint: String::new(),
+            warnings: Vec::new(),
+        };
+
+        let mut with_gpu = BoxConfig::default_for("worker-01");
+        with_gpu.cls = "worker".to_string();
+        with_gpu.gpus = Some(config::parse_gpus("nvidia:24g").unwrap());
+
+        let mut no_gpu = BoxConfig::default_for("worker-02");
+        no_gpu.cls = "worker".to_string();
+        no_gpu.gpus = Some(Vec::new());
+
+        let mut unknown = BoxConfig::default_for("workstation");
+        unknown.cls = "workstation".to_string();
+        unknown.gpus = None;
+
+        let mut boxes = BTreeMap::new();
+        boxes.insert("worker-01".to_string(), with_gpu);
+        boxes.insert("worker-02".to_string(), no_gpu);
+        boxes.insert("workstation".to_string(), unknown);
+
+        let msg = format_block_message(&cfg, &res, &boxes);
+        let w1_line = msg
+            .lines()
+            .find(|l| l.starts_with("  worker-01: "))
+            .unwrap();
+        let w2_line = msg
+            .lines()
+            .find(|l| l.starts_with("  worker-02: "))
+            .unwrap();
+        let ws_line = msg
+            .lines()
+            .find(|l| l.starts_with("  workstation: "))
+            .unwrap();
+
+        assert!(w1_line.contains("gpus=nvidia:24g"), "line={w1_line}");
+        assert!(!w2_line.contains("gpus="), "line={w2_line}");
+        assert!(!ws_line.contains("gpus="), "line={ws_line}");
+    }
 }

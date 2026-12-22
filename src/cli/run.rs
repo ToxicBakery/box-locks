@@ -50,7 +50,9 @@ Targets (give one box, @class, --any, --tag, or --need):
   @<class>             Run on any box of this class.
   --any BOX1,BOX2,...  Run on any box in the list.
   --tag TAG            Require this box tag (can repeat; can combine with @class).
-  --need K=V[,K=V]     Require box facts: os, arch, mem (20g, 512m), threads.
+  --need K=V[,K=V]     Require box facts: os, arch, mem (20g, 512m), threads,
+                       gpu (any, amd, nvidia, intel, apple), vram (16g).
+                       gpu and vram select a box. They do not reserve the GPU.
                        Use it with a target, or alone to select from all boxes.
 
 Options:
