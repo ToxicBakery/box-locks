@@ -9,6 +9,7 @@ Thus the queue records all work, and the agents share the hosts.
 | `claude-settings.json` | `~/.claude/settings.json` | `PreToolUse` hook for Claude Code |
 | `agy-hooks.json` | `~/.gemini/config/hooks.json` | `PreToolUse` hook for `agy` |
 | `queue-enforce.conf` | `~/.config/box-locks/queue.conf` | Guard keys for the default-deny rule |
+| `agent-rules.md` | `~/.claude/CLAUDE.md` and `~/.gemini/AGENTS.md` | Rules that tell the agents how to select a box |
 
 ## Before you start
 
@@ -29,6 +30,8 @@ CAUTION: Tell the agents that work at this time before you start. When a hook an
 3. Merge `agy-hooks.json` into `~/.gemini/config/hooks.json`.
    Keep the other top-level entries of that file.
 4. Run `BOX_LEAD_ADMIN=1 box-config check`. It makes sure that the `agy` hook is enabled.
+5. Add the text of `agent-rules.md` to `~/.claude/CLAUDE.md` and to `~/.gemini/AGENTS.md`.
+   Change the box names and the class names to your names.
 
 Claude Code reads a changed `settings.json` after some seconds. A restart is not necessary.
 
@@ -36,7 +39,7 @@ Claude Code reads a changed `settings.json` after some seconds. A restart is not
 
 - The matcher is `Bash|Monitor`. The `Monitor` tool also starts shell commands, so the matcher must include it.
 - The guard reads `tool_input.command` from the hook input. It stops a command with exit code 2 and writes the refusal text to stderr.
-- A second config folder (`CLAUDE_CONFIG_DIR`) has its own `settings.json`. Add the same hook entry to each config folder. The wrapper script can stay in `~/.claude/hooks/`.
+- A second config folder (`CLAUDE_CONFIG_DIR`) has its own `settings.json` and its own `CLAUDE.md`. Add the same hook entry and the same rules to each config folder. The wrapper script can stay in `~/.claude/hooks/`.
 - Subagents use the hooks of their parent session.
 
 ## Notes on the agy hook
@@ -51,10 +54,12 @@ Claude Code reads a changed `settings.json` after some seconds. A restart is not
 |---|---|
 | Short command (60 s limit) | `box-run <local_box> --light -- '<cmd>'` |
 | Build, test, or other long job | `box-run <box\|@class> --est DUR --wait DUR -- '<cmd>'` |
+| Job on a remote box with local files | `box-run @class --push LOCAL:REMOTE --pull REMOTE:LOCAL --est DUR --wait DUR -- '<cmd>'` |
 | File copy | `box-cp <box> -- rsync\|scp <args>` |
 | Queue state | `box-status`, `box-queue` |
 
 - Put the full command in one quoted string after `--`. The `cd`, the pipes, and the redirects go inside the quotes.
+- The guard does not select a box. Without the rules of `agent-rules.md`, agents pin most jobs to the local host, and the other boxes stay idle.
 - The guard stops a wait loop (`while`, `sleep`). Start a long `box-run` as a background task, and wait for its end.
 - A box job does not load the interactive shell profile. Use the full path of a tool that is not on the default `PATH`.
 
