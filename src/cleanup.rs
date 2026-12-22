@@ -5,9 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use chrono::NaiveDateTime;
-use serde_json::{Map, Value};
 
-use crate::clock::{iso, local_naive_to_epoch, parse_iso};
+use crate::clock::{local_naive_to_epoch, parse_iso};
 use crate::config::{BoxConfig, QueueConfig};
 use crate::errors::EX_REFUSED;
 use crate::history::History;
@@ -250,32 +249,15 @@ pub fn cleanup(
     if !lost_requests.is_empty() {
         let history = History::new(state_dir);
         for req in lost_requests {
-            let mut m = Map::new();
-            m.insert("id".to_string(), Value::String(req.id));
-            m.insert("seq".to_string(), Value::from(req.seq));
-            m.insert("agent".to_string(), Value::String(req.agent));
-            m.insert("project".to_string(), Value::String(req.project));
-            m.insert("label".to_string(), Value::String(req.label));
-            m.insert("kind".to_string(), Value::String(req.kind));
-            m.insert("slots".to_string(), Value::from(req.slots as u64));
-            m.insert(
-                "box".to_string(),
-                req.box_name.map(Value::String).unwrap_or(Value::Null),
-            );
-            m.insert("est_s".to_string(), Value::from(req.est_s));
-            m.insert("hard_s".to_string(), Value::from(req.hard_s));
-            m.insert(
-                "start".to_string(),
-                req.started
-                    .map(|t| Value::String(iso(t)))
-                    .unwrap_or(Value::Null),
-            );
-            m.insert("end".to_string(), Value::String("lost".to_string()));
-            m.insert("real_s".to_string(), Value::Null);
-            m.insert("rc".to_string(), Value::Null);
-            m.insert(
-                "reason".to_string(),
-                Value::String("job process died".to_string()),
+            let m = crate::history::job_entry(
+                &req,
+                req.box_name.as_deref(),
+                req.slots,
+                req.started,
+                None,
+                None,
+                None,
+                "job process died",
             );
             let _ = history.append(&m);
         }

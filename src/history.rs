@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
+use crate::clock::iso;
+use crate::model::Request;
 use crate::platform::FileLock;
 
 fn as_finite_number(value: Option<&Value>) -> Option<f64> {
@@ -19,6 +21,115 @@ fn as_finite_number(value: Option<&Value>) -> Option<f64> {
         Some(f)
     } else {
         None
+    }
+}
+
+/// Build the history line of one job. `finish` and the cleanup of lost jobs use it.
+#[allow(clippy::too_many_arguments)]
+pub fn job_entry(
+    req: &Request,
+    box_name: Option<&str>,
+    slots: usize,
+    start: Option<f64>,
+    end: Option<f64>,
+    real_s: Option<i64>,
+    rc: Option<i32>,
+    reason: &str,
+) -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert("id".to_string(), Value::String(req.id.clone()));
+    m.insert("seq".to_string(), Value::from(req.seq));
+    m.insert("agent".to_string(), Value::String(req.agent.clone()));
+    m.insert("project".to_string(), Value::String(req.project.clone()));
+    m.insert("label".to_string(), Value::String(req.label.clone()));
+    m.insert("kind".to_string(), Value::String(req.kind.clone()));
+    m.insert("slots".to_string(), Value::from(slots as u64));
+    m.insert(
+        "box".to_string(),
+        box_name
+            .map(|b| Value::String(b.to_string()))
+            .unwrap_or(Value::Null),
+    );
+    m.insert("est_s".to_string(), Value::from(req.est_s));
+    m.insert("hard_s".to_string(), Value::from(req.hard_s));
+    m.insert(
+        "start".to_string(),
+        start
+            .map(|t| Value::String(iso(t)))
+            .unwrap_or(Value::Null),
+    );
+    m.insert(
+        "end".to_string(),
+        match end {
+            Some(t) => Value::String(iso(t)),
+            None => Value::String("lost".to_string()),
+        },
+    );
+    m.insert(
+        "real_s".to_string(),
+        real_s.map(Value::from).unwrap_or(Value::Null),
+    );
+    m.insert("rc".to_string(), rc.map(Value::from).unwrap_or(Value::Null));
+    m.insert("reason".to_string(), Value::String(reason.to_string()));
+    m.insert("target".to_string(), req.target.to_json());
+    m.insert("pinned".to_string(), Value::Bool(req.target.pinned()));
+    m.insert("submitted".to_string(), Value::String(iso(req.submitted)));
+    let wait_s = start
+        .map(|s| Value::from(((s - req.submitted).round_ties_even() as i64).max(0)))
+        .unwrap_or(Value::Null);
+    m.insert("wait_s".to_string(), wait_s);
+    m
+}
+
+/// Summary of the pinned share and the wait times of history entries.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PinSummary {
+    pub with_data: usize,
+    pub pinned: usize,
+    pub median_wait_pinned_s: Option<f64>,
+    pub median_wait_other_s: Option<f64>,
+}
+
+fn median(values: &mut [f64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+    let mid = values.len() / 2;
+    if values.len().is_multiple_of(2) {
+        Some((values[mid - 1] + values[mid]) / 2.0)
+    } else {
+        Some(values[mid])
+    }
+}
+
+/// Calculate the pinned share and the median wait time of history entries.
+pub fn pin_summary(entries: &[Map<String, Value>]) -> PinSummary {
+    let mut with_data = 0usize;
+    let mut pinned = 0usize;
+    let mut pinned_waits: Vec<f64> = Vec::new();
+    let mut other_waits: Vec<f64> = Vec::new();
+
+    for entry in entries {
+        let Some(is_pinned) = entry.get("pinned").and_then(Value::as_bool) else {
+            continue;
+        };
+        with_data += 1;
+        if is_pinned {
+            pinned += 1;
+            if let Some(w) = as_finite_number(entry.get("wait_s")) {
+                pinned_waits.push(w);
+            }
+        } else if let Some(w) = as_finite_number(entry.get("wait_s")) {
+            other_waits.push(w);
+        }
+    }
+
+    PinSummary {
+        with_data,
+        pinned,
+        median_wait_pinned_s: median(&mut pinned_waits),
+        median_wait_other_s: median(&mut other_waits),
     }
 }
 
@@ -168,5 +279,222 @@ mod tests {
         assert_eq!(h.max_seq(), 4);
         assert!((h.ratio("lbl", 5).unwrap() - 1.75).abs() < 1e-9);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn sample_request(target: crate::model::Target, submitted: f64) -> Request {
+        Request {
+            id: "q7".to_string(),
+            seq: 7,
+            agent: "agent-a".to_string(),
+            project: "proj-a".to_string(),
+            label: "build".to_string(),
+            kind: "shared".to_string(),
+            slots: 2,
+            est_s: 300,
+            hard_s: 600,
+            target,
+            prefer: None,
+            allow_io: false,
+            limit_free: false,
+            settle_s: 0,
+            pid: 1234,
+            pid_start: 5678,
+            cwd: "/tmp".to_string(),
+            cmd: "true".to_string(),
+            submitted,
+            wait_until: None,
+            heartbeat: submitted,
+            priority: 0,
+            round: 0,
+            frozen: false,
+            sub: 0,
+            reserved_box: None,
+            state: "running".to_string(),
+            box_name: Some("worker-01".to_string()),
+            started: None,
+            extra: Map::new(),
+        }
+    }
+
+    #[test]
+    fn test_job_entry_finished_and_clamped_wait() {
+        let target = crate::model::Target {
+            boxes: Some(vec!["worker-01".to_string()]),
+            cls: None,
+            tags: vec![],
+            need: crate::model::Need::default(),
+            extra: Map::new(),
+        };
+        let submitted = 1_700_000_000.0;
+        let start = submitted + 45.4;
+        let end = start + 120.0;
+        let req = sample_request(target.clone(), submitted);
+
+        let entry = job_entry(
+            &req,
+            Some("worker-01"),
+            2,
+            Some(start),
+            Some(end),
+            Some(120),
+            Some(0),
+            "done",
+        );
+
+        assert_eq!(entry.get("id"), Some(&Value::String("q7".to_string())));
+        assert_eq!(entry.get("seq"), Some(&Value::from(7)));
+        assert_eq!(
+            entry.get("agent"),
+            Some(&Value::String("agent-a".to_string()))
+        );
+        assert_eq!(
+            entry.get("project"),
+            Some(&Value::String("proj-a".to_string()))
+        );
+        assert_eq!(
+            entry.get("label"),
+            Some(&Value::String("build".to_string()))
+        );
+        assert_eq!(
+            entry.get("kind"),
+            Some(&Value::String("shared".to_string()))
+        );
+        assert_eq!(entry.get("slots"), Some(&Value::from(2u64)));
+        assert_eq!(
+            entry.get("box"),
+            Some(&Value::String("worker-01".to_string()))
+        );
+        assert_eq!(entry.get("est_s"), Some(&Value::from(300)));
+        assert_eq!(entry.get("hard_s"), Some(&Value::from(600)));
+        assert_eq!(entry.get("start"), Some(&Value::String(iso(start))));
+        assert_eq!(entry.get("end"), Some(&Value::String(iso(end))));
+        assert_eq!(entry.get("real_s"), Some(&Value::from(120)));
+        assert_eq!(entry.get("rc"), Some(&Value::from(0)));
+        assert_eq!(
+            entry.get("reason"),
+            Some(&Value::String("done".to_string()))
+        );
+        assert_eq!(entry.get("target"), Some(&target.to_json()));
+        assert_eq!(entry.get("pinned"), Some(&Value::Bool(true)));
+        assert_eq!(entry.get("submitted"), Some(&Value::String(iso(submitted))));
+        assert_eq!(entry.get("wait_s"), Some(&Value::from(45)));
+
+        // Clock skew before submit clamps wait_s to 0.
+        let skewed = job_entry(
+            &req,
+            Some("worker-01"),
+            1,
+            Some(submitted - 10.0),
+            Some(end),
+            Some(130),
+            Some(0),
+            "done",
+        );
+        assert_eq!(skewed.get("wait_s"), Some(&Value::from(0)));
+    }
+
+    #[test]
+    fn test_job_entry_lost_without_start() {
+        let target = crate::model::Target {
+            boxes: None,
+            cls: Some("worker".to_string()),
+            tags: vec![],
+            need: crate::model::Need::default(),
+            extra: Map::new(),
+        };
+        let submitted = 1_700_000_000.0;
+        let req = sample_request(target.clone(), submitted);
+
+        let entry = job_entry(&req, None, req.slots, None, None, None, None, "job process died");
+        assert_eq!(entry.get("box"), Some(&Value::Null));
+        assert_eq!(entry.get("start"), Some(&Value::Null));
+        assert_eq!(entry.get("end"), Some(&Value::String("lost".to_string())));
+        assert_eq!(entry.get("real_s"), Some(&Value::Null));
+        assert_eq!(entry.get("rc"), Some(&Value::Null));
+        assert_eq!(entry.get("wait_s"), Some(&Value::Null));
+        assert_eq!(entry.get("target"), Some(&target.to_json()));
+        assert_eq!(entry.get("pinned"), Some(&Value::Bool(false)));
+        assert_eq!(entry.get("submitted"), Some(&Value::String(iso(submitted))));
+    }
+
+    #[test]
+    fn test_job_entry_with_need_target() {
+        let need = crate::model::Need {
+            os: Some("linux".to_string()),
+            mem_mb: Some(16_384),
+            ..crate::model::Need::default()
+        };
+        let target = crate::model::Target {
+            boxes: None,
+            cls: None,
+            tags: vec![],
+            need,
+            extra: Map::new(),
+        };
+        let submitted = 1_700_000_000.0;
+        let req = sample_request(target, submitted);
+
+        let entry = job_entry(
+            &req,
+            Some("worker-02"),
+            1,
+            Some(submitted + 5.0),
+            Some(submitted + 65.0),
+            Some(60),
+            Some(0),
+            "done",
+        );
+        let tgt = entry.get("target").and_then(Value::as_object).unwrap();
+        let need_obj = tgt.get("need").and_then(Value::as_object).unwrap();
+        assert_eq!(need_obj.get("os"), Some(&Value::String("linux".to_string())));
+        assert_eq!(need_obj.get("mem_mb"), Some(&Value::from(16_384u64)));
+        assert_eq!(entry.get("pinned"), Some(&Value::Bool(false)));
+    }
+
+    #[test]
+    fn test_pin_summary_cases() {
+        let mut old_entry = Map::new();
+        old_entry.insert("id".to_string(), Value::String("q1".to_string()));
+        assert_eq!(pin_summary(&[old_entry.clone()]), PinSummary::default());
+
+        let make_new = |is_pinned: bool, wait_s: Option<i64>| -> Map<String, Value> {
+            let mut m = Map::new();
+            m.insert("pinned".to_string(), Value::Bool(is_pinned));
+            m.insert(
+                "wait_s".to_string(),
+                wait_s.map(Value::from).unwrap_or(Value::Null),
+            );
+            m
+        };
+
+        // Mix of old entries, odd pinned waits (10, 30, 90), even other waits (20, 40),
+        // and one pinned entry with null wait_s.
+        let mixed = vec![
+            old_entry,
+            make_new(true, Some(90)),
+            make_new(true, Some(10)),
+            make_new(true, Some(30)),
+            make_new(true, None),
+            make_new(false, Some(40)),
+            make_new(false, Some(20)),
+        ];
+        let summary = pin_summary(&mixed);
+        assert_eq!(summary.with_data, 6);
+        assert_eq!(summary.pinned, 4);
+        assert_eq!(summary.median_wait_pinned_s, Some(30.0));
+        assert_eq!(summary.median_wait_other_s, Some(30.0));
+
+        // Even pinned count checks the mean of the two middle values.
+        let even_pinned = vec![
+            make_new(true, Some(10)),
+            make_new(true, Some(20)),
+            make_new(true, Some(40)),
+            make_new(true, Some(100)),
+        ];
+        let even_summary = pin_summary(&even_pinned);
+        assert_eq!(even_summary.with_data, 4);
+        assert_eq!(even_summary.pinned, 4);
+        assert_eq!(even_summary.median_wait_pinned_s, Some(30.0));
+        assert_eq!(even_summary.median_wait_other_s, None);
     }
 }

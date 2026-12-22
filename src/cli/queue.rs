@@ -10,7 +10,7 @@ use crate::clock::{hhmm, real_now, Clock};
 use crate::config;
 use crate::duration::{format_duration, parse_duration};
 use crate::errors::{BoxError, BoxResult, EX_CANCELLED};
-use crate::history::History;
+use crate::history::{self, History};
 use crate::identity;
 use crate::liveness;
 use crate::model::{PlanEntry, QueueState, Request, Tombstone};
@@ -656,6 +656,23 @@ fn format_history_text(
         }
     }
 
+    let summary = history::pin_summary(entries);
+    if summary.with_data > 0 {
+        let pct = (((summary.pinned as f64) * 100.0) / (summary.with_data as f64)).round() as u64;
+        let pinned_wait = summary
+            .median_wait_pinned_s
+            .map(format_duration)
+            .unwrap_or_else(|| "-".to_string());
+        let other_wait = summary
+            .median_wait_other_s
+            .map(format_duration)
+            .unwrap_or_else(|| "-".to_string());
+        lines.push(format!(
+            "pinned: {} of {} jobs ({pct}%); median wait: pinned {pinned_wait}, other {other_wait}",
+            summary.pinned, summary.with_data
+        ));
+    }
+
     lines.join("\n")
 }
 
@@ -1151,5 +1168,54 @@ mod tests {
             parse_queue_args(&vec_s(&["--history", "--need", "os=linux"])).unwrap_err();
         assert_eq!(err_hist.code, EX_USAGE);
         assert_eq!(err_hist.message, "option is not valid with --history");
+    }
+
+    #[test]
+    fn test_format_history_text_pin_summary() {
+        let make_row = |id: &str, pinned: Option<bool>, wait_s: Option<i64>| -> Map<String, Value> {
+            let mut m = Map::new();
+            m.insert("id".to_string(), Value::String(id.to_string()));
+            m.insert("label".to_string(), Value::String("build".to_string()));
+            m.insert("box".to_string(), Value::String("worker-01".to_string()));
+            m.insert("est_s".to_string(), Value::from(60));
+            m.insert("real_s".to_string(), Value::from(60));
+            m.insert("rc".to_string(), Value::from(0));
+            if let Some(p) = pinned {
+                m.insert("pinned".to_string(), Value::Bool(p));
+            }
+            if let Some(w) = wait_s {
+                m.insert("wait_s".to_string(), Value::from(w));
+            }
+            m
+        };
+
+        // New entries with both groups show the summary line.
+        let both = vec![
+            make_row("q1", Some(true), Some(90)),
+            make_row("q2", Some(false), Some(15)),
+        ];
+        let text_both = format_history_text(&both, None, None);
+        assert!(
+            text_both.contains("pinned: 1 of 2 jobs (50%); median wait: pinned 1m30s, other 15s"),
+            "text:\n{text_both}"
+        );
+
+        // A group with no wait time shows '-'.
+        let only_pinned = vec![make_row("q1", Some(true), Some(45))];
+        let text_one = format_history_text(&only_pinned, Some("build"), Some(1.0));
+        assert!(
+            text_one.contains("pinned: 1 of 1 jobs (100%); median wait: pinned 45s, other -"),
+            "text:\n{text_one}"
+        );
+
+        // Old entries without the pinned key omit the summary line.
+        let old_only = vec![make_row("q1", None, None)];
+        let text_old = format_history_text(&old_only, None, None);
+        assert!(!text_old.contains("pinned:"), "text:\n{text_old}");
+
+        // Empty history omits the summary line.
+        let text_empty = format_history_text(&[], None, None);
+        assert_eq!(text_empty, "history: (empty)");
+        assert!(!text_empty.contains("pinned:"));
     }
 }

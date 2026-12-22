@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use serde_json::{Map, Value};
+use serde_json::Map;
 
 use crate::cleanup::{self, box_dir};
-use crate::clock::{hhmm, hhmmss, iso, legacy_timestamp, real_now, Clock};
+use crate::clock::{hhmm, hhmmss, legacy_timestamp, real_now, Clock};
 use crate::config::{self, BoxConfig, QueueConfig};
 use crate::copy as box_copy;
 use crate::duration::{format_duration, parse_duration};
@@ -1393,25 +1393,16 @@ pub fn finish(
 
         state.requests.retain(|r| r.id != req.id);
 
-        let mut m = Map::new();
-        m.insert("id".to_string(), Value::String(req.id.clone()));
-        m.insert("seq".to_string(), Value::from(req.seq));
-        m.insert("agent".to_string(), Value::String(req.agent.clone()));
-        m.insert("project".to_string(), Value::String(req.project.clone()));
-        m.insert("label".to_string(), Value::String(req.label.clone()));
-        m.insert("kind".to_string(), Value::String(req.kind.clone()));
-        m.insert("slots".to_string(), Value::from(started.slots.len() as u64));
-        m.insert(
-            "box".to_string(),
-            Value::String(started.box_cfg.name.clone()),
+        let m = crate::history::job_entry(
+            req,
+            Some(&started.box_cfg.name),
+            started.slots.len(),
+            Some(started_ts),
+            Some(now),
+            Some(real_s),
+            Some(rc),
+            reason,
         );
-        m.insert("est_s".to_string(), Value::from(req.est_s));
-        m.insert("hard_s".to_string(), Value::from(req.hard_s));
-        m.insert("start".to_string(), Value::String(iso(started_ts)));
-        m.insert("end".to_string(), Value::String(iso(now)));
-        m.insert("real_s".to_string(), Value::from(real_s));
-        m.insert("rc".to_string(), Value::from(rc));
-        m.insert("reason".to_string(), Value::String(reason.to_string()));
         let _ = History::new(state_dir).append(&m);
 
         for &slot_num in &started.slots {

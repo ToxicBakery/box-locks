@@ -1261,3 +1261,124 @@ fn test_gpu_need_selection_what_if_and_status() {
     assert_eq!(boxes[1]["name"], "worker-02");
     assert_eq!(boxes[1]["gpus"], serde_json::json!([]));
 }
+
+#[test]
+fn test_history_records_target_pinned_and_wait_time() {
+    let tmp = TestDir::new("history-pin");
+    let conf = tmp.path.join("conf");
+    let state = tmp.path.join("state");
+    fs::create_dir_all(&conf).unwrap();
+    fs::create_dir_all(&state).unwrap();
+
+    fs::write(
+        conf.join("worker-01.conf"),
+        "transport=local\nhosts=worker-01\nclass=worker\nslots=2\nmode=shared\n",
+    )
+    .unwrap();
+    fs::write(
+        conf.join("worker-02.conf"),
+        "transport=local\nhosts=worker-02\nclass=worker\nslots=2\nmode=shared\n",
+    )
+    .unwrap();
+
+    let bin = bin_path();
+    let cdir = conf.to_string_lossy().to_string();
+    let sdir = state.to_string_lossy().to_string();
+    let envs = [
+        ("BOX_CONF_DIR", cdir.as_str()),
+        ("BOX_STATE_DIR", sdir.as_str()),
+        ("BOX_AGENT", "agent-a"),
+    ];
+
+    // Run one pinned job on worker-01 and one class job on @worker.
+    let run_pinned = run_bin(
+        &bin,
+        &[
+            "box-run",
+            "worker-01",
+            "--est",
+            "1m",
+            "--label",
+            "pin-test",
+            "-q",
+            "--",
+            "true",
+        ],
+        &envs,
+        None,
+    );
+    assert_eq!(
+        run_pinned.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&run_pinned.stderr)
+    );
+
+    let run_class = run_bin(
+        &bin,
+        &[
+            "box-run",
+            "@worker",
+            "--est",
+            "1m",
+            "--label",
+            "pin-test",
+            "-q",
+            "--",
+            "true",
+        ],
+        &envs,
+        None,
+    );
+    assert_eq!(
+        run_class.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&run_class.stderr)
+    );
+
+    // JSON history records target, pinned, submitted, and wait_s.
+    let hist_json_out = run_bin(&bin, &["box-queue", "--history", "--json"], &envs, None);
+    assert_eq!(
+        hist_json_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&hist_json_out.stderr)
+    );
+    let hist_arr: Vec<Value> =
+        serde_json::from_slice(&hist_json_out.stdout).expect("parse history json");
+    assert_eq!(hist_arr.len(), 2);
+
+    assert_eq!(hist_arr[0]["pinned"], Value::Bool(true));
+    assert_eq!(
+        hist_arr[0]["target"]["boxes"],
+        serde_json::json!(["worker-01"])
+    );
+    assert!(hist_arr[0]["target"]["class"].is_null());
+    assert!(hist_arr[0]["submitted"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+    assert!(hist_arr[0]["wait_s"].as_i64().is_some_and(|w| w >= 0));
+
+    assert_eq!(hist_arr[1]["pinned"], Value::Bool(false));
+    assert!(hist_arr[1]["target"]["boxes"].is_null());
+    assert_eq!(hist_arr[1]["target"]["class"], "worker");
+    assert!(hist_arr[1]["submitted"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+    assert!(hist_arr[1]["wait_s"].as_i64().is_some_and(|w| w >= 0));
+
+    // Text history includes the pinned share summary line.
+    let hist_text_out = run_bin(&bin, &["box-queue", "--history"], &envs, None);
+    assert_eq!(
+        hist_text_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&hist_text_out.stderr)
+    );
+    let hist_text = String::from_utf8_lossy(&hist_text_out.stdout);
+    assert!(
+        hist_text.contains("pinned: 1 of 2 jobs (50%)"),
+        "stdout:\n{hist_text}"
+    );
+}
