@@ -155,15 +155,11 @@ pub fn scale_cpu_quota(quota: &str, count: usize) -> String {
 }
 
 fn threads_from_box(box_cfg: &BoxConfig, slots: Option<&[usize]>, light: bool) -> Option<usize> {
-    let total = box_cfg.threads?;
     if light {
-        total.checked_div(box_cfg.slots).map(|n| n.max(1))
+        box_cfg.thread_share(1)
     } else {
-        let held = slots.map_or(1, |s| s.len().max(1)).min(box_cfg.slots);
-        total
-            .saturating_mul(held)
-            .checked_div(box_cfg.slots)
-            .map(|n| n.max(1))
+        let held = slots.map_or(1, |s| s.len().max(1));
+        box_cfg.thread_share(held)
     }
 }
 

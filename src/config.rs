@@ -222,6 +222,15 @@ pub fn valid_abs_dir(spec: &str) -> bool {
         && !spec.contains('\r')
 }
 
+/// Return the canonical arch name, or None for an unknown name.
+pub fn normalize_arch(text: &str) -> Option<&'static str> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "x86_64" | "amd64" => Some("x86_64"),
+        "arm64" | "aarch64" => Some("arm64"),
+        _ => None,
+    }
+}
+
 /// Configuration of one compute box.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoxConfig {
@@ -235,7 +244,11 @@ pub struct BoxConfig {
     pub mode_until: Option<f64>,
     pub mode_note: String,
     pub os: String,
+    pub arch: String,
     pub threads: Option<usize>,
+    pub mem_gb: Option<u64>,
+    pub slot_threads: Option<usize>,
+    pub slot_mem_gb: Option<u64>,
     pub perf_epoch: String,
     pub light_max: usize,
     pub light_rate_count: Option<usize>,
@@ -275,7 +288,11 @@ impl BoxConfig {
             mode_until: None,
             mode_note: String::new(),
             os: "linux".to_string(),
+            arch: String::new(),
             threads: None,
+            mem_gb: None,
+            slot_threads: None,
+            slot_mem_gb: None,
             perf_epoch: String::new(),
             light_max: 3,
             light_rate_count: None,
@@ -349,6 +366,62 @@ impl BoxConfig {
             return Some(&qconf.hostpulse_data_dir);
         }
         None
+    }
+
+    /// Return the thread share of `held` slots, or None when `threads` is not set.
+    /// Value: max(1, threads * min(held, slots) / slots).
+    pub fn thread_share(&self, held: usize) -> Option<usize> {
+        let total = self.threads?;
+        let clamped = held.min(self.slots);
+        total
+            .saturating_mul(clamped)
+            .checked_div(self.slots)
+            .map(|n| n.max(1))
+    }
+
+    /// Return the threads for one slot: `slot_threads`, else `thread_share(1)`.
+    pub fn effective_slot_threads(&self) -> Option<usize> {
+        self.slot_threads.or_else(|| self.thread_share(1))
+    }
+
+    /// Return the memory for one slot in GB: `slot_mem_gb`, else `mem_gb / slots` (rounded down).
+    pub fn effective_slot_mem_gb(&self) -> Option<u64> {
+        if let Some(m) = self.slot_mem_gb {
+            return Some(m);
+        }
+        self.mem_gb?.checked_div(self.slots as u64)
+    }
+
+    /// Return the threads of the full box: `threads`, else `slot_threads * slots`.
+    pub fn total_threads(&self) -> Option<usize> {
+        self.threads
+            .or_else(|| self.slot_threads.map(|t| t.saturating_mul(self.slots)))
+    }
+
+    /// Return the memory of the full box in GB: `mem_gb`, else `slot_mem_gb * slots`.
+    pub fn total_mem_gb(&self) -> Option<u64> {
+        self.mem_gb.or_else(|| {
+            self.slot_mem_gb
+                .map(|m| m.saturating_mul(self.slots as u64))
+        })
+    }
+
+    /// Return one line of facts for people and agents.
+    pub fn facts_text(&self) -> String {
+        let mut parts = vec![format!("os={}", self.os)];
+        if !self.arch.is_empty() {
+            parts.push(format!("arch={}", self.arch));
+        }
+        if let Some(mem) = self.total_mem_gb() {
+            parts.push(format!("mem={mem}G"));
+        }
+        match (self.effective_slot_threads(), self.effective_slot_mem_gb()) {
+            (Some(t), Some(m)) => parts.push(format!("slot={t}t/{m}G")),
+            (Some(t), None) => parts.push(format!("slot={t}t")),
+            (None, Some(m)) => parts.push(format!("slot={m}G")),
+            (None, None) => {}
+        }
+        parts.join(" ")
     }
 }
 
@@ -510,11 +583,44 @@ fn load_one_box(path: &Path) -> BoxConfig {
         }
     }
 
+    let mut arch = String::new();
+    if let Some(v) = kv.get("arch").filter(|s| !s.is_empty()) {
+        if let Some(canon) = normalize_arch(v) {
+            arch = canon.to_string();
+        } else {
+            problems.push(format!("{name}: unknown arch '{v}'"));
+        }
+    }
+
     let mut threads = None;
     if let Some(v) = kv.get("threads").filter(|s| !s.is_empty()) {
         match parse_int(v, 1) {
             Ok(n) => threads = Some(n as usize),
             Err(_) => problems.push(format!("{name}: bad threads value '{v}'")),
+        }
+    }
+
+    let mut mem_gb = None;
+    if let Some(v) = kv.get("mem_gb").filter(|s| !s.is_empty()) {
+        match parse_int(v, 1) {
+            Ok(n) => mem_gb = Some(n as u64),
+            Err(_) => problems.push(format!("{name}: bad mem_gb value '{v}'")),
+        }
+    }
+
+    let mut slot_threads = None;
+    if let Some(v) = kv.get("slot_threads").filter(|s| !s.is_empty()) {
+        match parse_int(v, 1) {
+            Ok(n) => slot_threads = Some(n as usize),
+            Err(_) => problems.push(format!("{name}: bad slot_threads value '{v}'")),
+        }
+    }
+
+    let mut slot_mem_gb = None;
+    if let Some(v) = kv.get("slot_mem_gb").filter(|s| !s.is_empty()) {
+        match parse_int(v, 1) {
+            Ok(n) => slot_mem_gb = Some(n as u64),
+            Err(_) => problems.push(format!("{name}: bad slot_mem_gb value '{v}'")),
         }
     }
 
@@ -673,7 +779,11 @@ fn load_one_box(path: &Path) -> BoxConfig {
         "mode_until",
         "mode_note",
         "os",
+        "arch",
         "threads",
+        "mem_gb",
+        "slot_threads",
+        "slot_mem_gb",
         "perf_epoch",
         "light_max",
         "light_rate",
@@ -711,7 +821,11 @@ fn load_one_box(path: &Path) -> BoxConfig {
         mode_until,
         mode_note,
         os: box_os,
+        arch,
         threads,
+        mem_gb,
+        slot_threads,
+        slot_mem_gb,
         perf_epoch,
         light_max,
         light_rate_count,
@@ -971,6 +1085,22 @@ pub fn check_boxes(boxes: &BTreeMap<String, BoxConfig>) -> Vec<String> {
                 cfg.slot_cpus.len(),
                 cfg.slots
             ));
+        }
+        if let (Some(a), Some(b)) = (cfg.slot_mem_gb, cfg.mem_gb) {
+            if a.saturating_mul(cfg.slots as u64) > b {
+                issues.push(format!(
+                    "{box_name}: slot_mem_gb {a} for {} slots is above mem_gb {b}",
+                    cfg.slots
+                ));
+            }
+        }
+        if let (Some(a), Some(b)) = (cfg.slot_threads, cfg.threads) {
+            if a.saturating_mul(cfg.slots) > b {
+                issues.push(format!(
+                    "{box_name}: slot_threads {a} for {} slots is above threads {b}",
+                    cfg.slots
+                ));
+            }
         }
         if cfg.os == "darwin" {
             if !cfg.cgroup_slice.is_empty() {
@@ -1475,6 +1605,280 @@ mod tests {
                 "missing issue for {key}: {issues:?}"
             );
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_normalize_arch() {
+        assert_eq!(normalize_arch("x86_64"), Some("x86_64"));
+        assert_eq!(normalize_arch("amd64"), Some("x86_64"));
+        assert_eq!(normalize_arch("AMD64"), Some("x86_64"));
+        assert_eq!(normalize_arch("  amd64  "), Some("x86_64"));
+        assert_eq!(normalize_arch("arm64"), Some("arm64"));
+        assert_eq!(normalize_arch("aarch64"), Some("arm64"));
+        assert_eq!(normalize_arch("AARCH64"), Some("arm64"));
+        assert_eq!(normalize_arch("riscv"), None);
+        assert_eq!(normalize_arch(""), None);
+    }
+
+    #[test]
+    fn test_load_box_facts_keys() {
+        let dir = temp_dir("box-facts-ok");
+        fs::write(
+            dir.join("worker-01.conf"),
+            "ssh=worker-01\n\
+             hosts=worker-01\n\
+             mode=shared\n\
+             slots=2\n\
+             threads=16\n\
+             arch=x86_64\n\
+             mem_gb=64\n\
+             slot_threads=8\n\
+             slot_mem_gb=32\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("macos-01.conf"),
+            "ssh=macos-01\n\
+             hosts=macos-01\n\
+             os=darwin\n\
+             arch=aarch64\n\
+             mode=shared\n\
+             slots=2\n",
+        )
+        .unwrap();
+
+        let boxes = load_boxes(&dir);
+        let worker = &boxes["worker-01"];
+        assert_eq!(worker.arch, "x86_64");
+        assert_eq!(worker.mem_gb, Some(64));
+        assert_eq!(worker.slot_threads, Some(8));
+        assert_eq!(worker.slot_mem_gb, Some(32));
+        assert!(worker.problems.is_empty());
+        assert!(worker.extra.is_empty());
+
+        let mac = &boxes["macos-01"];
+        assert_eq!(mac.arch, "arm64");
+        assert!(mac.problems.is_empty());
+        assert!(mac.extra.is_empty());
+
+        assert!(check_boxes(&boxes).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_load_box_facts_bad_and_empty_values() {
+        let dir = temp_dir("box-facts-bad");
+        fs::write(
+            dir.join("worker-02.conf"),
+            "ssh=worker-02\n\
+             hosts=worker-02\n\
+             mode=shared\n\
+             slots=2\n\
+             arch=riscv\n\
+             mem_gb=0\n\
+             slot_threads=abc\n\
+             slot_mem_gb=-5\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("worker-01.conf"),
+            "ssh=worker-01\n\
+             hosts=worker-01\n\
+             mode=shared\n\
+             slots=2\n\
+             arch=\n\
+             mem_gb=\n\
+             slot_threads=\n\
+             slot_mem_gb=\n",
+        )
+        .unwrap();
+
+        let boxes = load_boxes(&dir);
+        let bad = &boxes["worker-02"];
+        assert_eq!(bad.arch, "");
+        assert_eq!(bad.mem_gb, None);
+        assert_eq!(bad.slot_threads, None);
+        assert_eq!(bad.slot_mem_gb, None);
+        assert_eq!(bad.problems.len(), 4);
+        assert!(bad
+            .problems
+            .contains(&"worker-02: unknown arch 'riscv'".to_string()));
+        assert!(bad
+            .problems
+            .contains(&"worker-02: bad mem_gb value '0'".to_string()));
+        assert!(bad
+            .problems
+            .contains(&"worker-02: bad slot_threads value 'abc'".to_string()));
+        assert!(bad
+            .problems
+            .contains(&"worker-02: bad slot_mem_gb value '-5'".to_string()));
+
+        let empty = &boxes["worker-01"];
+        assert_eq!(empty.arch, "");
+        assert_eq!(empty.mem_gb, None);
+        assert_eq!(empty.slot_threads, None);
+        assert_eq!(empty.slot_mem_gb, None);
+        assert!(empty.problems.is_empty());
+        assert!(empty.extra.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_load_box_facts_absent() {
+        let dir = temp_dir("box-facts-absent");
+        fs::write(
+            dir.join("workstation.conf"),
+            "ssh=workstation\n\
+             hosts=workstation\n\
+             mode=shared\n\
+             slots=2\n",
+        )
+        .unwrap();
+
+        let boxes = load_boxes(&dir);
+        let host = &boxes["workstation"];
+        assert_eq!(host.arch, "");
+        assert_eq!(host.mem_gb, None);
+        assert_eq!(host.slot_threads, None);
+        assert_eq!(host.slot_mem_gb, None);
+        assert!(host.problems.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_effective_slot_threads_and_mem() {
+        let mut cfg = BoxConfig::default_for("worker-01");
+        cfg.slots = 2;
+        assert_eq!(cfg.effective_slot_threads(), None);
+        assert_eq!(cfg.effective_slot_mem_gb(), None);
+
+        cfg.threads = Some(32);
+        assert_eq!(cfg.effective_slot_threads(), Some(16));
+
+        cfg.slot_threads = Some(10);
+        assert_eq!(cfg.effective_slot_threads(), Some(10));
+
+        cfg.threads = None;
+        assert_eq!(cfg.effective_slot_threads(), Some(10));
+
+        cfg.mem_gb = Some(30);
+        assert_eq!(cfg.effective_slot_mem_gb(), Some(15));
+
+        cfg.mem_gb = Some(31);
+        assert_eq!(cfg.effective_slot_mem_gb(), Some(15));
+
+        cfg.slot_mem_gb = Some(12);
+        assert_eq!(cfg.effective_slot_mem_gb(), Some(12));
+
+        cfg.mem_gb = None;
+        assert_eq!(cfg.effective_slot_mem_gb(), Some(12));
+    }
+
+    #[test]
+    fn test_total_threads_and_mem() {
+        let mut cfg = BoxConfig::default_for("worker-01");
+        cfg.slots = 4;
+        assert_eq!(cfg.total_threads(), None);
+        assert_eq!(cfg.total_mem_gb(), None);
+
+        cfg.slot_threads = Some(8);
+        cfg.slot_mem_gb = Some(16);
+        assert_eq!(cfg.total_threads(), Some(32));
+        assert_eq!(cfg.total_mem_gb(), Some(64));
+
+        cfg.threads = Some(48);
+        cfg.mem_gb = Some(128);
+        assert_eq!(cfg.total_threads(), Some(48));
+        assert_eq!(cfg.total_mem_gb(), Some(128));
+    }
+
+    #[test]
+    fn test_facts_text() {
+        let mut full = BoxConfig::default_for("worker-01");
+        full.os = "linux".to_string();
+        full.arch = "x86_64".to_string();
+        full.slots = 2;
+        full.mem_gb = Some(64);
+        full.slot_threads = Some(8);
+        full.slot_mem_gb = Some(32);
+        assert_eq!(
+            full.facts_text(),
+            "os=linux arch=x86_64 mem=64G slot=8t/32G"
+        );
+
+        let only_os = BoxConfig::default_for("worker-02");
+        assert_eq!(only_os.facts_text(), "os=linux");
+
+        let mut only_threads = BoxConfig::default_for("workstation");
+        only_threads.slots = 2;
+        only_threads.threads = Some(16);
+        assert_eq!(only_threads.facts_text(), "os=linux slot=8t");
+
+        let mut only_mem = BoxConfig::default_for("macos-01");
+        only_mem.os = "darwin".to_string();
+        only_mem.slots = 2;
+        only_mem.mem_gb = Some(64);
+        assert_eq!(only_mem.facts_text(), "os=darwin mem=64G slot=32G");
+    }
+
+    #[test]
+    fn test_check_boxes_facts_limits_and_bad_values() {
+        let dir = temp_dir("check-facts");
+        fs::write(
+            dir.join("worker-01.conf"),
+            "ssh=worker-01\n\
+             hosts=worker-01\n\
+             mode=shared\n\
+             slots=2\n\
+             threads=16\n\
+             mem_gb=64\n\
+             slot_threads=8\n\
+             slot_mem_gb=32\n",
+        )
+        .unwrap();
+        let ok_boxes = load_boxes(&dir);
+        assert!(check_boxes(&ok_boxes).is_empty());
+
+        fs::write(
+            dir.join("worker-02.conf"),
+            "ssh=worker-02\n\
+             hosts=worker-02\n\
+             mode=shared\n\
+             slots=2\n\
+             threads=16\n\
+             mem_gb=64\n\
+             slot_threads=9\n\
+             slot_mem_gb=33\n",
+        )
+        .unwrap();
+        let over_boxes = load_boxes(&dir);
+        let issues = check_boxes(&over_boxes);
+        assert!(issues
+            .contains(&"worker-02: slot_mem_gb 33 for 2 slots is above mem_gb 64".to_string()));
+        assert!(issues
+            .contains(&"worker-02: slot_threads 9 for 2 slots is above threads 16".to_string()));
+        assert_eq!(issues.len(), 2);
+
+        fs::write(
+            dir.join("macos-01.conf"),
+            "ssh=macos-01\n\
+             hosts=macos-01\n\
+             os=darwin\n\
+             mode=shared\n\
+             slots=2\n\
+             arch=mips\n\
+             mem_gb=bad\n\
+             slot_threads=0\n\
+             slot_mem_gb=bad\n",
+        )
+        .unwrap();
+        let bad_boxes = load_boxes(&dir);
+        let bad_issues = check_boxes(&bad_boxes);
+        assert!(bad_issues.contains(&"macos-01: unknown arch 'mips'".to_string()));
+        assert!(bad_issues.contains(&"macos-01: bad mem_gb value 'bad'".to_string()));
+        assert!(bad_issues.contains(&"macos-01: bad slot_threads value '0'".to_string()));
+        assert!(bad_issues.contains(&"macos-01: bad slot_mem_gb value 'bad'".to_string()));
         let _ = fs::remove_dir_all(&dir);
     }
 }

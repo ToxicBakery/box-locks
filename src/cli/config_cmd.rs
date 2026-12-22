@@ -237,6 +237,9 @@ fn format_config_show(boxes: &BTreeMap<String, BoxConfig>, qconf: &QueueConfig) 
             }
             let mode_until_text = cfg.mode_until.map(iso).unwrap_or_default();
             let threads_text = cfg.threads.map(|t| t.to_string()).unwrap_or_default();
+            let mem_gb_text = cfg.mem_gb.map(|m| m.to_string()).unwrap_or_default();
+            let slot_threads_text = cfg.slot_threads.map(|t| t.to_string()).unwrap_or_default();
+            let slot_mem_gb_text = cfg.slot_mem_gb.map(|m| m.to_string()).unwrap_or_default();
             lines.extend([
                 format!("box {}:", cfg.name),
                 format!("  name={}", cfg.name),
@@ -249,7 +252,11 @@ fn format_config_show(boxes: &BTreeMap<String, BoxConfig>, qconf: &QueueConfig) 
                 format!("  mode_until={mode_until_text}"),
                 format!("  mode_note={}", cfg.mode_note),
                 format!("  os={}", cfg.os),
+                format!("  arch={}", cfg.arch),
                 format!("  threads={threads_text}"),
+                format!("  mem_gb={mem_gb_text}"),
+                format!("  slot_threads={slot_threads_text}"),
+                format!("  slot_mem_gb={slot_mem_gb_text}"),
                 format!("  perf_epoch={}", cfg.perf_epoch),
                 format!("  light_max={}", cfg.light_max),
                 format!(
@@ -492,4 +499,137 @@ fn main_config_inner(argv: &[String], env: &HashMap<String, String>) -> BoxResul
 
     println!("box-config: {} boxes, no problems", boxes.len());
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "boxq-test-config-cmd-{name}-{}-{}",
+            std::process::id(),
+            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn test_format_config_show_includes_facts_keys() {
+        let mut boxes = BTreeMap::new();
+
+        let mut worker = BoxConfig::default_for("worker-01");
+        worker.os = "linux".to_string();
+        worker.arch = "x86_64".to_string();
+        worker.threads = Some(16);
+        worker.mem_gb = Some(64);
+        worker.slot_threads = Some(8);
+        worker.slot_mem_gb = Some(32);
+        boxes.insert("worker-01".to_string(), worker);
+
+        let workstation = BoxConfig::default_for("workstation");
+        boxes.insert("workstation".to_string(), workstation);
+
+        let out = format_config_show(&boxes, &QueueConfig::default());
+        assert!(out.contains(
+            "box worker-01:\n\
+             \x20 name=worker-01\n\
+             \x20 ssh=worker-01\n\
+             \x20 hosts=worker-01\n\
+             \x20 class=worker-01\n\
+             \x20 tags=\n\
+             \x20 slots=2\n\
+             \x20 mode=off\n\
+             \x20 mode_until=\n\
+             \x20 mode_note=\n\
+             \x20 os=linux\n\
+             \x20 arch=x86_64\n\
+             \x20 threads=16\n\
+             \x20 mem_gb=64\n\
+             \x20 slot_threads=8\n\
+             \x20 slot_mem_gb=32\n\
+             \x20 perf_epoch="
+        ));
+        assert!(out.contains(
+            "box workstation:\n\
+             \x20 name=workstation\n\
+             \x20 ssh=workstation\n\
+             \x20 hosts=workstation\n\
+             \x20 class=workstation\n\
+             \x20 tags=\n\
+             \x20 slots=2\n\
+             \x20 mode=off\n\
+             \x20 mode_until=\n\
+             \x20 mode_note=\n\
+             \x20 os=linux\n\
+             \x20 arch=\n\
+             \x20 threads=\n\
+             \x20 mem_gb=\n\
+             \x20 slot_threads=\n\
+             \x20 slot_mem_gb=\n\
+             \x20 perf_epoch="
+        ));
+    }
+
+    #[test]
+    fn test_main_config_check_reports_bad_facts_values() {
+        let root = temp_dir("check-bad");
+        let conf = root.join("conf");
+        let home = root.join("home");
+        fs::create_dir_all(&conf).unwrap();
+        fs::create_dir_all(&home).unwrap();
+
+        let mut env = HashMap::new();
+        env.insert(
+            "BOX_CONF_DIR".to_string(),
+            conf.to_string_lossy().to_string(),
+        );
+        env.insert("BOX_HOME".to_string(), home.to_string_lossy().to_string());
+
+        fs::write(
+            conf.join("worker-01.conf"),
+            "ssh=worker-01\n\
+             hosts=worker-01\n\
+             mode=shared\n\
+             slots=2\n\
+             arch=amd64\n\
+             threads=16\n\
+             mem_gb=64\n\
+             slot_threads=8\n\
+             slot_mem_gb=32\n",
+        )
+        .unwrap();
+        let rc_ok = main_config(&["check".to_string(), "--no-ssh".to_string()], &env);
+        assert_eq!(rc_ok, 0);
+
+        fs::write(
+            conf.join("worker-02.conf"),
+            "ssh=worker-02\n\
+             hosts=worker-02\n\
+             mode=shared\n\
+             slots=2\n\
+             arch=riscv\n\
+             mem_gb=0\n\
+             slot_threads=bad\n\
+             slot_mem_gb=-1\n",
+        )
+        .unwrap();
+        let boxes = config::load_boxes(&conf);
+        let issues = config::check_boxes(&boxes);
+        assert!(issues.contains(&"worker-02: unknown arch 'riscv'".to_string()));
+        assert!(issues.contains(&"worker-02: bad mem_gb value '0'".to_string()));
+        assert!(issues.contains(&"worker-02: bad slot_threads value 'bad'".to_string()));
+        assert!(issues.contains(&"worker-02: bad slot_mem_gb value '-1'".to_string()));
+
+        let rc_bad = main_config(&["check".to_string(), "--no-ssh".to_string()], &env);
+        assert_eq!(rc_bad, 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
