@@ -113,12 +113,97 @@ fn collect_extra(data: &Map<String, Value>, known: &[&str]) -> Map<String, Value
     extra
 }
 
+/// Format memory in MB as "<N>g" when a multiple of 1024 MB, else "<N>m".
+pub fn format_mem_mb(mem_mb: u64) -> String {
+    if mem_mb.is_multiple_of(1024) {
+        format!("{}g", mem_mb / 1024)
+    } else {
+        format!("{mem_mb}m")
+    }
+}
+
+/// Needs of a job that a candidate box must satisfy.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Need {
+    pub os: Option<String>,
+    pub arch: Option<String>,
+    pub mem_mb: Option<u64>,
+    pub threads: Option<usize>,
+}
+
+impl Need {
+    pub fn is_empty(&self) -> bool {
+        self.os.is_none()
+            && self.arch.is_none()
+            && self.mem_mb.is_none()
+            && self.threads.is_none()
+    }
+
+    pub fn text(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(ref os) = self.os {
+            parts.push(format!("os={os}"));
+        }
+        if let Some(ref arch) = self.arch {
+            parts.push(format!("arch={arch}"));
+        }
+        if let Some(mem_mb) = self.mem_mb {
+            parts.push(format!("mem={}", format_mem_mb(mem_mb)));
+        }
+        if let Some(threads) = self.threads {
+            parts.push(format!("threads={threads}"));
+        }
+        parts.join(",")
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut out = Map::new();
+        if let Some(ref os) = self.os {
+            out.insert("os".to_string(), Value::String(os.clone()));
+        }
+        if let Some(ref arch) = self.arch {
+            out.insert("arch".to_string(), Value::String(arch.clone()));
+        }
+        if let Some(mem_mb) = self.mem_mb {
+            out.insert("mem_mb".to_string(), Value::from(mem_mb));
+        }
+        if let Some(threads) = self.threads {
+            out.insert("threads".to_string(), Value::from(threads as u64));
+        }
+        Value::Object(out)
+    }
+
+    pub fn from_json(value: &Value) -> Result<Self, String> {
+        let data = require_object(value, "need")?;
+        let os = as_opt_str(data.get("os"), "os")?;
+        let arch = as_opt_str(data.get("arch"), "arch")?;
+        let mem_mb = match data.get("mem_mb") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(as_u64(v, "mem_mb")?),
+        };
+        let threads = match data.get("threads") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                usize::try_from(as_u64(v, "threads")?)
+                    .map_err(|_| "key 'threads' out of range".to_string())?,
+            ),
+        };
+        Ok(Self {
+            os,
+            arch,
+            mem_mb,
+            threads,
+        })
+    }
+}
+
 /// Box selection target of a request.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Target {
     pub boxes: Option<Vec<String>>,
     pub cls: Option<String>,
     pub tags: Vec<String>,
+    pub need: Need,
     pub extra: Map<String, Value>,
 }
 
@@ -141,6 +226,9 @@ impl Target {
         }
         for tag in &self.tags {
             parts.push(format!("+{tag}"));
+        }
+        if !self.need.is_empty() {
+            parts.push(format!("need({})", self.need.text()));
         }
         parts.join(" ")
     }
@@ -165,6 +253,9 @@ impl Target {
             "tags".to_string(),
             Value::Array(self.tags.iter().cloned().map(Value::String).collect()),
         );
+        if !self.need.is_empty() {
+            out.insert("need".to_string(), self.need.to_json());
+        }
         merge_extra(&mut out, &self.extra);
         Value::Object(out)
     }
@@ -177,11 +268,16 @@ impl Target {
             None => Vec::new(),
             Some(v) => as_str_list(v, "tags")?,
         };
-        let extra = collect_extra(data, &["boxes", "class", "tags"]);
+        let need = match data.get("need") {
+            None | Some(Value::Null) => Need::default(),
+            Some(v) => Need::from_json(v)?,
+        };
+        let extra = collect_extra(data, &["boxes", "class", "tags", "need"]);
         Ok(Self {
             boxes,
             cls,
             tags,
+            need,
             extra,
         })
     }
@@ -625,6 +721,7 @@ mod tests {
             boxes: Some(vec!["worker-01".to_string()]),
             cls: None,
             tags: vec![],
+            need: Need::default(),
             extra: Map::new(),
         };
         assert!(pinned.pinned());
@@ -634,6 +731,7 @@ mod tests {
             boxes: None,
             cls: Some("worker".to_string()),
             tags: vec!["gpu".to_string()],
+            need: Need::default(),
             extra: Map::new(),
         };
         assert!(!cls_tag.pinned());
@@ -643,10 +741,161 @@ mod tests {
             boxes: Some(vec!["a".to_string(), "b".to_string()]),
             cls: None,
             tags: vec![],
+            need: Need::default(),
             extra: Map::new(),
         };
         assert!(!any.pinned());
         assert_eq!(any.text(), "any(a,b)");
+    }
+
+    #[test]
+    fn test_need_text_and_is_empty() {
+        let empty = Need::default();
+        assert!(empty.is_empty());
+        assert_eq!(empty.text(), "");
+
+        let only_os = Need {
+            os: Some("linux".to_string()),
+            ..Need::default()
+        };
+        assert!(!only_os.is_empty());
+        assert_eq!(only_os.text(), "os=linux");
+
+        let only_arch = Need {
+            arch: Some("x86_64".to_string()),
+            ..Need::default()
+        };
+        assert!(!only_arch.is_empty());
+        assert_eq!(only_arch.text(), "arch=x86_64");
+
+        let mem_m = Need {
+            mem_mb: Some(512),
+            ..Need::default()
+        };
+        assert!(!mem_m.is_empty());
+        assert_eq!(mem_m.text(), "mem=512m");
+
+        let mem_g = Need {
+            mem_mb: Some(20480),
+            ..Need::default()
+        };
+        assert!(!mem_g.is_empty());
+        assert_eq!(mem_g.text(), "mem=20g");
+
+        let only_threads = Need {
+            threads: Some(8),
+            ..Need::default()
+        };
+        assert!(!only_threads.is_empty());
+        assert_eq!(only_threads.text(), "threads=8");
+
+        let all = Need {
+            os: Some("darwin".to_string()),
+            arch: Some("arm64".to_string()),
+            mem_mb: Some(20480),
+            threads: Some(4),
+        };
+        assert!(!all.is_empty());
+        assert_eq!(all.text(), "os=darwin,arch=arm64,mem=20g,threads=4");
+    }
+
+    #[test]
+    fn test_need_json_round_trip_and_errors() {
+        let full = Need {
+            os: Some("linux".to_string()),
+            arch: Some("x86_64".to_string()),
+            mem_mb: Some(20480),
+            threads: Some(8),
+        };
+        let encoded = full.to_json();
+        assert_eq!(
+            encoded,
+            json!({
+                "os": "linux",
+                "arch": "x86_64",
+                "mem_mb": 20480,
+                "threads": 8
+            })
+        );
+        assert_eq!(Need::from_json(&encoded).unwrap(), full);
+
+        let partial = Need {
+            mem_mb: Some(512),
+            ..Need::default()
+        };
+        let partial_json = partial.to_json();
+        assert_eq!(partial_json, json!({"mem_mb": 512}));
+        assert_eq!(Need::from_json(&partial_json).unwrap(), partial);
+
+        assert_eq!(Need::from_json(&json!({})).unwrap(), Need::default());
+        assert!(Need::from_json(&json!("bad")).is_err());
+        assert!(Need::from_json(&json!({"os": 1})).is_err());
+        assert!(Need::from_json(&json!({"mem_mb": "20g"})).is_err());
+        assert!(Need::from_json(&json!({"mem_mb": -1})).is_err());
+        assert!(Need::from_json(&json!({"threads": true})).is_err());
+        assert!(Need::from_json(&json!({"threads": -2})).is_err());
+    }
+
+    #[test]
+    fn test_target_need_json() {
+        let plain = Target {
+            boxes: Some(vec!["worker-01".to_string()]),
+            cls: None,
+            tags: vec![],
+            need: Need::default(),
+            extra: Map::new(),
+        };
+        let plain_json = plain.to_json();
+        assert!(plain_json.get("need").is_none());
+
+        let with_need = Target {
+            boxes: None,
+            cls: Some("worker".to_string()),
+            tags: vec![],
+            need: Need {
+                arch: Some("x86_64".to_string()),
+                mem_mb: Some(20480),
+                ..Need::default()
+            },
+            extra: Map::new(),
+        };
+        let encoded = with_need.to_json();
+        assert_eq!(encoded["need"], json!({"arch": "x86_64", "mem_mb": 20480}));
+        let decoded = Target::from_json(&encoded).unwrap();
+        assert_eq!(decoded, with_need);
+        assert!(decoded.extra.is_empty());
+
+        let old_json = json!({"boxes": ["workstation"], "class": null, "tags": []});
+        let loaded = Target::from_json(&old_json).unwrap();
+        assert!(loaded.need.is_empty());
+        assert!(loaded.extra.is_empty());
+    }
+
+    #[test]
+    fn test_target_text_with_need() {
+        let with_cls = Target {
+            boxes: None,
+            cls: Some("worker".to_string()),
+            tags: vec![],
+            need: Need {
+                mem_mb: Some(20480),
+                ..Need::default()
+            },
+            extra: Map::new(),
+        };
+        assert_eq!(with_cls.text(), "@worker need(mem=20g)");
+
+        let only_need = Target {
+            boxes: None,
+            cls: None,
+            tags: vec![],
+            need: Need {
+                arch: Some("x86_64".to_string()),
+                ..Need::default()
+            },
+            extra: Map::new(),
+        };
+        assert_eq!(only_need.text(), "need(arch=x86_64)");
     }
 
     #[test]

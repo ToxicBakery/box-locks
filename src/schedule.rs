@@ -799,6 +799,7 @@ mod tests {
                 boxes: Some(vec![target_box.to_string()]),
                 cls: None,
                 tags: vec![],
+                need: crate::model::Need::default(),
                 extra: serde_json::Map::new(),
             },
             prefer: None,
@@ -931,6 +932,7 @@ mod tests {
             boxes: None,
             cls: Some("pool".to_string()),
             tags: vec![],
+            need: crate::model::Need::default(),
             extra: serde_json::Map::new(),
         };
 

@@ -200,6 +200,7 @@ fn build_running_request(
             boxes: Some(vec![box_name.to_string()]),
             cls: None,
             tags: Vec::new(),
+            need: crate::model::Need::default(),
             extra: serde_json::Map::new(),
         },
         prefer: None,

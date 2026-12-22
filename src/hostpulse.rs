@@ -735,6 +735,7 @@ mod tests {
                 boxes: Some(vec!["workstation".to_string()]),
                 cls: None,
                 tags: vec![],
+                need: crate::model::Need::default(),
                 extra: Map::new(),
             },
             prefer: None,

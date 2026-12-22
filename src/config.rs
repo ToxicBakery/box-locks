@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::clock::parse_iso;
 use crate::duration::parse_duration;
 use crate::errors::{BoxError, BoxResult, EX_USAGE};
-use crate::model::Target;
+use crate::model::{format_mem_mb, Need, Target};
 
 const VALID_MODES: &[&str] = &["shared", "exclusive-only", "drain", "hold", "off"];
 const VALID_OS: &[&str] = &["linux", "darwin"];
@@ -1262,6 +1262,207 @@ pub fn drain_refusal(target: &Target, boxes: &BTreeMap<String, BoxConfig>) -> Op
     Some(drain_message(&cands, boxes))
 }
 
+fn parse_need_mem(val: &str) -> Option<u64> {
+    let low = val.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return None;
+    }
+    let (digits, mult) = if let Some(n) = low.strip_suffix("gb") {
+        (n, 1024u64)
+    } else if let Some(n) = low.strip_suffix('g') {
+        (n, 1024u64)
+    } else if let Some(n) = low.strip_suffix("mb") {
+        (n, 1u64)
+    } else if let Some(n) = low.strip_suffix('m') {
+        (n, 1u64)
+    } else {
+        (low.as_str(), 1024u64)
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let num: u64 = digits.parse().ok()?;
+    if num == 0 {
+        return None;
+    }
+    num.checked_mul(mult)
+}
+
+/// Parse the values of each --need option into one Need.
+pub fn parse_need(specs: &[String]) -> BoxResult<Need> {
+    let mut need = Need::default();
+    for spec in specs {
+        for raw_item in spec.split(',') {
+            let item = raw_item.trim();
+            if item.is_empty() {
+                return Err(BoxError::usage("bad --need item '' (use KEY=VALUE)"));
+            }
+            let Some((raw_key, raw_val)) = item.split_once('=') else {
+                return Err(BoxError::usage(format!(
+                    "bad --need item '{item}' (use KEY=VALUE)"
+                )));
+            };
+            let key = raw_key.trim();
+            let val = raw_val.trim();
+            match key {
+                "os" => {
+                    if !VALID_OS.contains(&val) {
+                        return Err(BoxError::usage(format!(
+                            "bad --need value 'os={val}' (use linux or darwin)"
+                        )));
+                    }
+                    if let Some(ref prev) = need.os {
+                        if prev != val {
+                            return Err(BoxError::usage("--need gives 'os' two times"));
+                        }
+                    } else {
+                        need.os = Some(val.to_string());
+                    }
+                }
+                "arch" => {
+                    let Some(canon) = normalize_arch(val) else {
+                        return Err(BoxError::usage(format!(
+                            "bad --need value 'arch={val}' (use x86_64 or arm64)"
+                        )));
+                    };
+                    if let Some(ref prev) = need.arch {
+                        if prev != canon {
+                            return Err(BoxError::usage("--need gives 'arch' two times"));
+                        }
+                    } else {
+                        need.arch = Some(canon.to_string());
+                    }
+                }
+                "mem" => {
+                    let Some(mb) = parse_need_mem(val) else {
+                        return Err(BoxError::usage(format!(
+                            "bad --need value 'mem={val}' (for example 20g or 512m)"
+                        )));
+                    };
+                    if let Some(prev) = need.mem_mb {
+                        if prev != mb {
+                            return Err(BoxError::usage("--need gives 'mem' two times"));
+                        }
+                    } else {
+                        need.mem_mb = Some(mb);
+                    }
+                }
+                "threads" => {
+                    let Ok(n) = parse_int(val, 1) else {
+                        return Err(BoxError::usage(format!(
+                            "bad --need value 'threads={val}'"
+                        )));
+                    };
+                    let Ok(count) = usize::try_from(n) else {
+                        return Err(BoxError::usage(format!(
+                            "bad --need value 'threads={val}'"
+                        )));
+                    };
+                    if let Some(prev) = need.threads {
+                        if prev != count {
+                            return Err(BoxError::usage("--need gives 'threads' two times"));
+                        }
+                    } else {
+                        need.threads = Some(count);
+                    }
+                }
+                _ => {
+                    return Err(BoxError::usage(format!(
+                        "bad --need key '{key}' (use os, arch, mem, or threads)"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(need)
+}
+
+/// Return (threads, mem_mb) that the box gives to a job of this kind and slot count.
+/// shared: the slot share times max(slots, 1), not above the box total when the total is known.
+/// exclusive: the full box (total_threads(), total_mem_gb()).
+pub fn job_capacity(box_cfg: &BoxConfig, kind: &str, slots: usize) -> (Option<usize>, Option<u64>) {
+    if kind == "shared" {
+        let count = slots.max(1);
+        let threads = box_cfg.effective_slot_threads().map(|t| {
+            let raw = t.saturating_mul(count);
+            box_cfg.total_threads().map_or(raw, |tot| raw.min(tot))
+        });
+        let mem_mb = box_cfg.effective_slot_mem_gb().map(|m| {
+            let raw = m.saturating_mul(count as u64).saturating_mul(1024);
+            box_cfg
+                .total_mem_gb()
+                .map_or(raw, |tot| raw.min(tot.saturating_mul(1024)))
+        });
+        (threads, mem_mb)
+    } else {
+        let threads = box_cfg.total_threads();
+        let mem_mb = box_cfg.total_mem_gb().map(|m| m.saturating_mul(1024));
+        (threads, mem_mb)
+    }
+}
+
+/// Return None when the box satisfies the need, else the cause as text.
+pub fn need_miss(need: &Need, box_cfg: &BoxConfig, kind: &str, slots: usize) -> Option<String> {
+    if need.is_empty() {
+        return None;
+    }
+    if let Some(ref want) = need.os {
+        if box_cfg.os != *want {
+            return Some(format!("{}: os is {} (need {want})", box_cfg.name, box_cfg.os));
+        }
+    }
+    if let Some(ref want) = need.arch {
+        if box_cfg.arch.is_empty() {
+            return Some(format!("{}: arch is not known (need {want})", box_cfg.name));
+        }
+        if box_cfg.arch != *want {
+            return Some(format!(
+                "{}: arch is {} (need {want})",
+                box_cfg.name, box_cfg.arch
+            ));
+        }
+    }
+    let (have_threads, have_mem_mb) = job_capacity(box_cfg, kind, slots);
+    if let Some(want) = need.mem_mb {
+        match have_mem_mb {
+            None => {
+                return Some(format!(
+                    "{}: memory is not known (need {})",
+                    box_cfg.name,
+                    format_mem_mb(want)
+                ));
+            }
+            Some(have) if have < want => {
+                return Some(format!(
+                    "{}: gives {} memory to this job (need {})",
+                    box_cfg.name,
+                    format_mem_mb(have),
+                    format_mem_mb(want)
+                ));
+            }
+            _ => {}
+        }
+    }
+    if let Some(want) = need.threads {
+        match have_threads {
+            None => {
+                return Some(format!(
+                    "{}: threads are not known (need {want})",
+                    box_cfg.name
+                ));
+            }
+            Some(have) if have < want => {
+                return Some(format!(
+                    "{}: gives {have} threads to this job (need {want})",
+                    box_cfg.name
+                ));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Resolve CLI target arguments into a validated Target.
 pub fn resolve_target(
     positional: Option<&str>,
@@ -1305,6 +1506,7 @@ pub fn resolve_target(
                 boxes: None,
                 cls: Some(cls_name.to_string()),
                 tags: clean_tags,
+                need: Need::default(),
                 extra: serde_json::Map::new(),
             }
         } else {
@@ -1313,6 +1515,7 @@ pub fn resolve_target(
                 boxes: Some(vec![box_name]),
                 cls: None,
                 tags: clean_tags,
+                need: Need::default(),
                 extra: serde_json::Map::new(),
             }
         }
@@ -1331,6 +1534,7 @@ pub fn resolve_target(
             boxes: Some(resolved),
             cls: None,
             tags: clean_tags,
+            need: Need::default(),
             extra: serde_json::Map::new(),
         }
     } else {
@@ -1338,6 +1542,7 @@ pub fn resolve_target(
             boxes: None,
             cls: None,
             tags: clean_tags,
+            need: Need::default(),
             extra: serde_json::Map::new(),
         }
     };
@@ -1880,5 +2085,239 @@ mod tests {
         assert!(bad_issues.contains(&"macos-01: bad slot_threads value '0'".to_string()));
         assert!(bad_issues.contains(&"macos-01: bad slot_mem_gb value 'bad'".to_string()));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parse_need() {
+        let one = parse_need(&["arch=amd64,mem=20g".to_string()]).unwrap();
+        assert_eq!(
+            one,
+            Need {
+                os: None,
+                arch: Some("x86_64".to_string()),
+                mem_mb: Some(20480),
+                threads: None,
+            }
+        );
+
+        let two = parse_need(&["os=darwin".to_string(), "arch=aarch64,threads=8".to_string()])
+            .unwrap();
+        assert_eq!(
+            two,
+            Need {
+                os: Some("darwin".to_string()),
+                arch: Some("arm64".to_string()),
+                mem_mb: None,
+                threads: Some(8),
+            }
+        );
+
+        assert_eq!(
+            parse_need(&["mem=512m".to_string()]).unwrap().mem_mb,
+            Some(512)
+        );
+        assert_eq!(
+            parse_need(&["mem=4".to_string()]).unwrap().mem_mb,
+            Some(4096)
+        );
+        assert_eq!(
+            parse_need(&["mem=4GB".to_string()]).unwrap().mem_mb,
+            Some(4096)
+        );
+        assert_eq!(
+            parse_need(&["threads=8".to_string()]).unwrap().threads,
+            Some(8)
+        );
+
+        let same_repeat = parse_need(&[
+            "os=linux,arch=amd64,mem=4g,threads=4".to_string(),
+            "os=linux,arch=x86_64,mem=4096m,threads=4".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(same_repeat.os.as_deref(), Some("linux"));
+        assert_eq!(same_repeat.arch.as_deref(), Some("x86_64"));
+        assert_eq!(same_repeat.mem_mb, Some(4096));
+        assert_eq!(same_repeat.threads, Some(4));
+
+        let bad_cases = [
+            (vec!["".to_string()], "bad --need item '' (use KEY=VALUE)"),
+            (
+                vec!["os=linux,".to_string()],
+                "bad --need item '' (use KEY=VALUE)",
+            ),
+            (
+                vec!["linux".to_string()],
+                "bad --need item 'linux' (use KEY=VALUE)",
+            ),
+            (
+                vec!["gpu=1".to_string()],
+                "bad --need key 'gpu' (use os, arch, mem, or threads)",
+            ),
+            (
+                vec!["os=bsd".to_string()],
+                "bad --need value 'os=bsd' (use linux or darwin)",
+            ),
+            (
+                vec!["arch=riscv".to_string()],
+                "bad --need value 'arch=riscv' (use x86_64 or arm64)",
+            ),
+            (
+                vec!["mem=0".to_string()],
+                "bad --need value 'mem=0' (for example 20g or 512m)",
+            ),
+            (
+                vec!["mem=-4g".to_string()],
+                "bad --need value 'mem=-4g' (for example 20g or 512m)",
+            ),
+            (
+                vec!["mem=1.5g".to_string()],
+                "bad --need value 'mem=1.5g' (for example 20g or 512m)",
+            ),
+            (
+                vec!["mem=20tb".to_string()],
+                "bad --need value 'mem=20tb' (for example 20g or 512m)",
+            ),
+            (
+                vec!["mem=18446744073709551615g".to_string()],
+                "bad --need value 'mem=18446744073709551615g' (for example 20g or 512m)",
+            ),
+            (
+                vec!["threads=0".to_string()],
+                "bad --need value 'threads=0'",
+            ),
+            (
+                vec!["threads=abc".to_string()],
+                "bad --need value 'threads=abc'",
+            ),
+            (
+                vec!["os=linux".to_string(), "os=darwin".to_string()],
+                "--need gives 'os' two times",
+            ),
+            (
+                vec!["arch=x86_64".to_string(), "arch=arm64".to_string()],
+                "--need gives 'arch' two times",
+            ),
+            (
+                vec!["mem=4g".to_string(), "mem=8g".to_string()],
+                "--need gives 'mem' two times",
+            ),
+            (
+                vec!["threads=4".to_string(), "threads=8".to_string()],
+                "--need gives 'threads' two times",
+            ),
+        ];
+        for (specs, want_msg) in bad_cases {
+            let err = parse_need(&specs).unwrap_err();
+            assert_eq!(err.code, EX_USAGE, "specs={specs:?}");
+            assert_eq!(err.message, want_msg, "specs={specs:?}");
+        }
+    }
+
+    #[test]
+    fn test_job_capacity() {
+        let mut cfg = BoxConfig::default_for("worker-01");
+        cfg.slots = 4;
+        cfg.threads = Some(32);
+        cfg.mem_gb = Some(64);
+        cfg.slot_threads = Some(8);
+        cfg.slot_mem_gb = Some(16);
+
+        assert_eq!(job_capacity(&cfg, "shared", 1), (Some(8), Some(16 * 1024)));
+        assert_eq!(job_capacity(&cfg, "shared", 2), (Some(16), Some(32 * 1024)));
+        assert_eq!(job_capacity(&cfg, "shared", 6), (Some(32), Some(64 * 1024)));
+        assert_eq!(
+            job_capacity(&cfg, "exclusive", 1),
+            (Some(32), Some(64 * 1024))
+        );
+
+        let empty = BoxConfig::default_for("worker-02");
+        assert_eq!(job_capacity(&empty, "shared", 1), (None, None));
+        assert_eq!(job_capacity(&empty, "exclusive", 1), (None, None));
+    }
+
+    #[test]
+    fn test_need_miss() {
+        let mut worker = BoxConfig::default_for("worker-01");
+        worker.os = "linux".to_string();
+        worker.arch = "x86_64".to_string();
+        worker.slots = 2;
+        worker.threads = Some(16);
+        worker.mem_gb = Some(32);
+        worker.slot_threads = Some(8);
+        worker.slot_mem_gb = Some(16);
+
+        let mut bare = BoxConfig::default_for("macos-01");
+        bare.os = "darwin".to_string();
+        bare.arch = String::new();
+
+        // 1. os mismatch
+        let n_os = Need {
+            os: Some("darwin".to_string()),
+            ..Need::default()
+        };
+        assert_eq!(
+            need_miss(&n_os, &worker, "shared", 1).as_deref(),
+            Some("worker-01: os is linux (need darwin)")
+        );
+
+        // 2. arch unknown
+        let n_arch = Need {
+            arch: Some("arm64".to_string()),
+            ..Need::default()
+        };
+        assert_eq!(
+            need_miss(&n_arch, &bare, "shared", 1).as_deref(),
+            Some("macos-01: arch is not known (need arm64)")
+        );
+
+        // 3. arch mismatch
+        assert_eq!(
+            need_miss(&n_arch, &worker, "shared", 1).as_deref(),
+            Some("worker-01: arch is x86_64 (need arm64)")
+        );
+
+        // 4. memory unknown
+        let n_mem = Need {
+            mem_mb: Some(20 * 1024),
+            ..Need::default()
+        };
+        assert_eq!(
+            need_miss(&n_mem, &bare, "shared", 1).as_deref(),
+            Some("macos-01: memory is not known (need 20g)")
+        );
+
+        // 5. memory too small
+        assert_eq!(
+            need_miss(&n_mem, &worker, "shared", 1).as_deref(),
+            Some("worker-01: gives 16g memory to this job (need 20g)")
+        );
+
+        // 6. threads unknown
+        let n_threads = Need {
+            threads: Some(12),
+            ..Need::default()
+        };
+        assert_eq!(
+            need_miss(&n_threads, &bare, "shared", 1).as_deref(),
+            Some("macos-01: threads are not known (need 12)")
+        );
+
+        // 7. threads too small
+        assert_eq!(
+            need_miss(&n_threads, &worker, "shared", 1).as_deref(),
+            Some("worker-01: gives 8 threads to this job (need 12)")
+        );
+
+        // Box satisfies all keys.
+        let n_ok = Need {
+            os: Some("linux".to_string()),
+            arch: Some("x86_64".to_string()),
+            mem_mb: Some(16 * 1024),
+            threads: Some(8),
+        };
+        assert_eq!(need_miss(&n_ok, &worker, "shared", 1), None);
+
+        // Empty need on a box with no facts.
+        assert_eq!(need_miss(&Need::default(), &bare, "shared", 1), None);
     }
 }
