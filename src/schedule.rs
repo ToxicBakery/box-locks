@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 
-use crate::config::{candidates as target_candidates, BoxConfig, QueueConfig};
+use crate::config::{candidates as target_candidates, need_miss, BoxConfig, QueueConfig};
 use crate::duration::format_duration;
 use crate::model::{Plan, PlanEntry, Request, RunningJob};
 
@@ -374,6 +374,30 @@ pub fn plan(
             );
             continue;
         }
+
+        let mut need_cands: Vec<String> = Vec::new();
+        let mut need_causes: Vec<String> = Vec::new();
+        for name in cands {
+            match need_miss(&req.target.need, &boxes[&name], &req.kind, req.slots) {
+                None => need_cands.push(name),
+                Some(cause) => need_causes.push(cause),
+            }
+        }
+        if need_cands.is_empty() {
+            entries.insert(
+                req.id.clone(),
+                PlanEntry {
+                    id: Some(req.id.clone()),
+                    reason: Some(format!(
+                        "no box satisfies the need: {}",
+                        need_causes.join("; ")
+                    )),
+                    ..PlanEntry::default()
+                },
+            );
+            continue;
+        }
+        let cands = need_cands;
 
         // The sticky box rule applies only while the reserved box can take the request.
         let mut sticky_box = req.reserved_box.clone();
@@ -1020,5 +1044,96 @@ mod tests {
         assert_eq!(p.entries["q3"].eta, None);
         assert_eq!(p.entries["q4"].box_name.as_deref(), Some("big"));
         assert_eq!(p.entries["q4"].eta, Some(now + 1200.0));
+    }
+
+    #[test]
+    fn test_plan_with_need() {
+        let now = 1000.0;
+        let qconf = QueueConfig::default();
+
+        let mut w1 = BoxConfig::default_for("worker-01");
+        w1.mode = "shared".to_string();
+        w1.os = "linux".to_string();
+        w1.arch = "x86_64".to_string();
+        w1.mem_gb = Some(32);
+        w1.slots = 2;
+
+        let mut w2 = BoxConfig::default_for("worker-02");
+        w2.mode = "shared".to_string();
+        w2.os = "linux".to_string();
+        w2.arch = "x86_64".to_string();
+        w2.mem_gb = Some(64);
+        w2.slots = 2;
+
+        let mut boxes = BTreeMap::new();
+        boxes.insert("worker-01".to_string(), w1);
+        boxes.insert("worker-02".to_string(), w2);
+
+        // worker-02 is busy until now + 1200 while worker-01 is free at now.
+        let running = vec![RunningJob {
+            id: Some("r1".to_string()),
+            agent: Some("Z".to_string()),
+            project: String::new(),
+            kind: "shared".to_string(),
+            label: String::new(),
+            box_name: "worker-02".to_string(),
+            slots: 2,
+            start: now,
+            est_s: 1200,
+            hard_s: 1800,
+            allow_io: false,
+            foreign: false,
+            approximate: false,
+        }];
+
+        // q1 needs 20g memory: it must go to worker-02 even though worker-01 is free.
+        let mut q1 = make_req("q1", 1, "A", "shared", 600, "worker-01");
+        q1.target = Target {
+            boxes: None,
+            cls: None,
+            tags: vec![],
+            need: crate::model::Need {
+                mem_mb: Some(20 * 1024),
+                ..crate::model::Need::default()
+            },
+            extra: serde_json::Map::new(),
+        };
+
+        // q2 needs 64g memory in one slot: no box satisfies it.
+        let mut q2 = make_req("q2", 2, "B", "shared", 600, "worker-01");
+        q2.target = Target {
+            boxes: None,
+            cls: None,
+            tags: vec![],
+            need: crate::model::Need {
+                mem_mb: Some(64 * 1024),
+                ..crate::model::Need::default()
+            },
+            extra: serde_json::Map::new(),
+        };
+
+        // q3 has no need and belongs to a different agent: it starts on worker-01 at now.
+        let mut q3 = make_req("q3", 3, "C", "shared", 600, "worker-01");
+        q3.target = Target {
+            boxes: None,
+            cls: None,
+            tags: vec![],
+            need: crate::model::Need::default(),
+            extra: serde_json::Map::new(),
+        };
+
+        let p = full_plan(now, &boxes, &running, &[q1, q2, q3], &qconf);
+        assert_eq!(p.entries["q1"].box_name.as_deref(), Some("worker-02"));
+        assert_eq!(p.entries["q1"].eta, Some(now + 1200.0));
+
+        assert_eq!(p.entries["q2"].box_name, None);
+        assert_eq!(p.entries["q2"].eta, None);
+        let q2_reason = p.entries["q2"].reason.as_deref().unwrap_or("");
+        assert!(q2_reason.starts_with("no box satisfies the need: "), "{q2_reason}");
+        assert!(q2_reason.contains("worker-01:"), "{q2_reason}");
+        assert!(q2_reason.contains("worker-02:"), "{q2_reason}");
+
+        assert_eq!(p.entries["q3"].box_name.as_deref(), Some("worker-01"));
+        assert_eq!(p.entries["q3"].eta, Some(now));
     }
 }

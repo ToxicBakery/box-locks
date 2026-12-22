@@ -1250,9 +1250,52 @@ pub fn drain_message(names: &[String], boxes: &BTreeMap<String, BoxConfig>) -> S
     )
 }
 
+/// Return sorted box names that match target and satisfy target.need.
+pub fn request_candidates(
+    target: &Target,
+    kind: &str,
+    slots: usize,
+    boxes: &BTreeMap<String, BoxConfig>,
+) -> Vec<String> {
+    candidates(target, boxes)
+        .into_iter()
+        .filter(|name| need_miss(&target.need, &boxes[name], kind, slots).is_none())
+        .collect()
+}
+
+/// Return the refusal text when no candidate box satisfies target.need.
+pub fn need_refusal(
+    target: &Target,
+    kind: &str,
+    slots: usize,
+    boxes: &BTreeMap<String, BoxConfig>,
+) -> Option<String> {
+    if target.need.is_empty() {
+        return None;
+    }
+    let mut causes = Vec::new();
+    for name in candidates(target, boxes) {
+        causes.push(need_miss(&target.need, &boxes[&name], kind, slots)?);
+    }
+    if causes.is_empty() {
+        Some(format!("no box satisfies --need {}", target.need.text()))
+    } else {
+        Some(format!(
+            "no box satisfies --need {}: {}",
+            target.need.text(),
+            causes.join("; ")
+        ))
+    }
+}
+
 /// Return the refusal text when each candidate box of target is in drain mode.
-pub fn drain_refusal(target: &Target, boxes: &BTreeMap<String, BoxConfig>) -> Option<String> {
-    let cands = candidates(target, boxes);
+pub fn drain_refusal(
+    target: &Target,
+    kind: &str,
+    slots: usize,
+    boxes: &BTreeMap<String, BoxConfig>,
+) -> Option<String> {
+    let cands = request_candidates(target, kind, slots, boxes);
     if cands.is_empty() {
         return None;
     }
@@ -1463,11 +1506,12 @@ pub fn need_miss(need: &Need, box_cfg: &BoxConfig, kind: &str, slots: usize) -> 
     None
 }
 
-/// Resolve CLI target arguments into a validated Target.
-pub fn resolve_target(
+/// Resolve CLI target arguments and a need into a validated Target.
+pub fn resolve_target_need(
     positional: Option<&str>,
     any_list: Option<&[String]>,
     tags: &[String],
+    need: &Need,
     boxes: &BTreeMap<String, BoxConfig>,
 ) -> BoxResult<Target> {
     if positional.is_some() && any_list.is_some() {
@@ -1485,9 +1529,9 @@ pub fn resolve_target(
         .into_iter()
         .collect();
 
-    if positional.is_none() && any_list.is_none() && clean_tags.is_empty() {
+    if positional.is_none() && any_list.is_none() && clean_tags.is_empty() && need.is_empty() {
         return Err(BoxError::usage(
-            "no target: give a box, @class, --any, or --tag",
+            "no target: give a box, @class, --any, --tag, or --need",
         ));
     }
 
@@ -1506,7 +1550,7 @@ pub fn resolve_target(
                 boxes: None,
                 cls: Some(cls_name.to_string()),
                 tags: clean_tags,
-                need: Need::default(),
+                need: need.clone(),
                 extra: serde_json::Map::new(),
             }
         } else {
@@ -1515,7 +1559,7 @@ pub fn resolve_target(
                 boxes: Some(vec![box_name]),
                 cls: None,
                 tags: clean_tags,
-                need: Need::default(),
+                need: need.clone(),
                 extra: serde_json::Map::new(),
             }
         }
@@ -1534,7 +1578,7 @@ pub fn resolve_target(
             boxes: Some(resolved),
             cls: None,
             tags: clean_tags,
-            need: Need::default(),
+            need: need.clone(),
             extra: serde_json::Map::new(),
         }
     } else {
@@ -1542,7 +1586,7 @@ pub fn resolve_target(
             boxes: None,
             cls: None,
             tags: clean_tags,
-            need: Need::default(),
+            need: need.clone(),
             extra: serde_json::Map::new(),
         }
     };
@@ -1554,6 +1598,16 @@ pub fn resolve_target(
         )));
     }
     Ok(target)
+}
+
+/// Resolve CLI target arguments into a validated Target.
+pub fn resolve_target(
+    positional: Option<&str>,
+    any_list: Option<&[String]>,
+    tags: &[String],
+    boxes: &BTreeMap<String, BoxConfig>,
+) -> BoxResult<Target> {
+    resolve_target_need(positional, any_list, tags, &Need::default(), boxes)
 }
 
 /// Update or remove keys in <box>.conf atomically.
@@ -2319,5 +2373,192 @@ mod tests {
 
         // Empty need on a box with no facts.
         assert_eq!(need_miss(&Need::default(), &bare, "shared", 1), None);
+    }
+
+    fn pool_boxes() -> BTreeMap<String, BoxConfig> {
+        let mut w1 = BoxConfig::default_for("worker-01");
+        w1.cls = "worker".to_string();
+        w1.mode = "shared".to_string();
+        w1.os = "linux".to_string();
+        w1.arch = "x86_64".to_string();
+        w1.mem_gb = Some(64);
+        w1.slots = 2;
+
+        let mut w2 = BoxConfig::default_for("worker-02");
+        w2.cls = "worker".to_string();
+        w2.mode = "shared".to_string();
+        w2.os = "linux".to_string();
+        w2.arch = "x86_64".to_string();
+        w2.mem_gb = Some(30);
+        w2.slots = 2;
+
+        let mut mac = BoxConfig::default_for("macos-01");
+        mac.cls = "mac".to_string();
+        mac.mode = "shared".to_string();
+        mac.os = "darwin".to_string();
+        mac.arch = "arm64".to_string();
+        mac.mem_gb = Some(32);
+        mac.slots = 2;
+
+        let mut boxes = BTreeMap::new();
+        boxes.insert("worker-01".to_string(), w1);
+        boxes.insert("worker-02".to_string(), w2);
+        boxes.insert("macos-01".to_string(), mac);
+        boxes
+    }
+
+    #[test]
+    fn test_resolve_target_need() {
+        let boxes = pool_boxes();
+
+        let only_need = Need {
+            os: Some("linux".to_string()),
+            ..Need::default()
+        };
+        let t1 = resolve_target_need(None, None, &[], &only_need, &boxes).unwrap();
+        assert_eq!(t1.boxes, None);
+        assert_eq!(t1.cls, None);
+        assert!(t1.tags.is_empty());
+        assert_eq!(t1.need, only_need);
+
+        let cls_need = Need {
+            arch: Some("x86_64".to_string()),
+            ..Need::default()
+        };
+        let t2 = resolve_target_need(Some("@worker"), None, &[], &cls_need, &boxes).unwrap();
+        assert_eq!(t2.boxes, None);
+        assert_eq!(t2.cls.as_deref(), Some("worker"));
+        assert_eq!(t2.need, cls_need);
+
+        let err = resolve_target_need(None, None, &[], &Need::default(), &boxes).unwrap_err();
+        assert_eq!(err.code, EX_USAGE);
+        assert_eq!(
+            err.message,
+            "no target: give a box, @class, --any, --tag, or --need"
+        );
+    }
+
+    #[test]
+    fn test_request_candidates() {
+        let boxes = pool_boxes();
+
+        let t_arch = Target {
+            need: Need {
+                arch: Some("x86_64".to_string()),
+                ..Need::default()
+            },
+            ..Target::default()
+        };
+        assert_eq!(
+            request_candidates(&t_arch, "shared", 1, &boxes),
+            vec!["worker-01".to_string(), "worker-02".to_string()]
+        );
+
+        let t_mem_worker = Target {
+            need: Need {
+                arch: Some("x86_64".to_string()),
+                mem_mb: Some(20 * 1024),
+                ..Need::default()
+            },
+            ..Target::default()
+        };
+        assert_eq!(
+            request_candidates(&t_mem_worker, "shared", 1, &boxes),
+            vec!["worker-01".to_string()]
+        );
+        assert_eq!(
+            request_candidates(&t_mem_worker, "shared", 2, &boxes),
+            vec!["worker-01".to_string(), "worker-02".to_string()]
+        );
+
+        let t_mem = Target {
+            need: Need {
+                mem_mb: Some(20 * 1024),
+                ..Need::default()
+            },
+            ..Target::default()
+        };
+        assert_eq!(
+            request_candidates(&t_mem, "shared", 1, &boxes),
+            vec!["worker-01".to_string()]
+        );
+        assert_eq!(
+            request_candidates(&t_mem, "shared", 2, &boxes),
+            vec![
+                "macos-01".to_string(),
+                "worker-01".to_string(),
+                "worker-02".to_string(),
+            ]
+        );
+
+        let t_excl = Target {
+            need: Need {
+                mem_mb: Some(30 * 1024),
+                ..Need::default()
+            },
+            ..Target::default()
+        };
+        assert_eq!(
+            request_candidates(&t_excl, "exclusive", 0, &boxes),
+            vec![
+                "macos-01".to_string(),
+                "worker-01".to_string(),
+                "worker-02".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_need_refusal() {
+        let boxes = pool_boxes();
+
+        let t_ok = Target {
+            need: Need {
+                mem_mb: Some(20 * 1024),
+                ..Need::default()
+            },
+            ..Target::default()
+        };
+        assert_eq!(need_refusal(&t_ok, "shared", 1, &boxes), None);
+
+        let t_fail = Target {
+            cls: Some("worker".to_string()),
+            need: Need {
+                mem_mb: Some(40 * 1024),
+                ..Need::default()
+            },
+            ..Target::default()
+        };
+        assert_eq!(
+            need_refusal(&t_fail, "shared", 1, &boxes).as_deref(),
+            Some(
+                "no box satisfies --need mem=40g: \
+                 worker-01: gives 32g memory to this job (need 40g); \
+                 worker-02: gives 15g memory to this job (need 40g)"
+            )
+        );
+    }
+
+    #[test]
+    fn test_drain_refusal_with_need() {
+        let mut boxes = pool_boxes();
+        let t_arm = Target {
+            need: Need {
+                arch: Some("arm64".to_string()),
+                ..Need::default()
+            },
+            ..Target::default()
+        };
+
+        // Only the box that satisfies the need is in drain mode.
+        boxes.get_mut("macos-01").unwrap().mode = "drain".to_string();
+        let msg = drain_refusal(&t_arm, "shared", 1, &boxes);
+        assert!(msg.as_deref().is_some_and(|m| m.contains("macos-01")));
+
+        // Only the boxes that do not satisfy the need are in drain mode.
+        boxes.get_mut("macos-01").unwrap().mode = "shared".to_string();
+        boxes.get_mut("worker-01").unwrap().mode = "drain".to_string();
+        boxes.get_mut("worker-02").unwrap().mode = "drain".to_string();
+        assert_eq!(drain_refusal(&t_arm, "shared", 1, &boxes), None);
     }
 }

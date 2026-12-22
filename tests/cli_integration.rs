@@ -994,3 +994,133 @@ fn test_multi_slot_shared_jobs_cli_and_concurrency() {
     assert!(hist_arr.iter().any(|item| item["kind"] == "shared" && item["slots"] == 3));
     assert!(hist_arr.iter().any(|item| item["kind"] == "shared" && item["slots"] == 2));
 }
+
+#[test]
+fn test_need_selection_and_what_if() {
+    let tmp = TestDir::new("need-select");
+    let conf = tmp.path.join("conf");
+    let state = tmp.path.join("state");
+    fs::create_dir_all(&conf).unwrap();
+    fs::create_dir_all(&state).unwrap();
+
+    fs::write(
+        conf.join("worker-01.conf"),
+        "transport=local\n\
+         os=linux\n\
+         arch=x86_64\n\
+         mem_gb=32\n\
+         slots=2\n\
+         mode=shared\n",
+    )
+    .unwrap();
+    fs::write(
+        conf.join("worker-02.conf"),
+        "transport=local\n\
+         os=linux\n\
+         arch=arm64\n\
+         mem_gb=32\n\
+         slots=2\n\
+         mode=shared\n",
+    )
+    .unwrap();
+
+    let bin = bin_path();
+    let cdir = conf.to_string_lossy().to_string();
+    let sdir = state.to_string_lossy().to_string();
+    let envs = [
+        ("BOX_CONF_DIR", cdir.as_str()),
+        ("BOX_STATE_DIR", sdir.as_str()),
+        ("BOX_AGENT", "agent-a"),
+    ];
+
+    // box-run with --need arch=arm64 runs on worker-02.
+    let run_ok = run_bin(
+        &bin,
+        &[
+            "box-run",
+            "--need",
+            "arch=arm64",
+            "--est",
+            "1m",
+            "-q",
+            "--",
+            "echo $BOX_NAME",
+        ],
+        &envs,
+        None,
+    );
+    assert_eq!(
+        run_ok.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&run_ok.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run_ok.stdout).trim(), "worker-02");
+
+    // box-run with --need mem=64g fails with code 64 and the refusal text.
+    let run_bad = run_bin(
+        &bin,
+        &["box-run", "--need", "mem=64g", "--est", "1m", "--", "true"],
+        &envs,
+        None,
+    );
+    assert_eq!(run_bad.status.code(), Some(64));
+    let run_bad_err = String::from_utf8_lossy(&run_bad.stderr);
+    assert!(
+        run_bad_err.contains("no box satisfies --need mem=64g"),
+        "stderr={run_bad_err}"
+    );
+
+    // box-queue --what-if with --need arch=x86_64 names worker-01 as the probable box.
+    let wi_ok = run_bin(
+        &bin,
+        &[
+            "box-queue",
+            "--what-if",
+            "--need",
+            "arch=x86_64",
+            "--est",
+            "5m",
+        ],
+        &envs,
+        None,
+    );
+    assert_eq!(
+        wi_ok.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&wi_ok.stderr)
+    );
+    let wi_ok_out = String::from_utf8_lossy(&wi_ok.stdout);
+    assert!(
+        wi_ok_out.contains("probable box worker-01"),
+        "stdout={wi_ok_out}"
+    );
+
+    // box-queue --what-if --json with --need mem=64g fails with code 64 and empty stdout.
+    let wi_bad = run_bin(
+        &bin,
+        &[
+            "box-queue",
+            "--what-if",
+            "--need",
+            "mem=64g",
+            "--est",
+            "5m",
+            "--json",
+        ],
+        &envs,
+        None,
+    );
+    assert_eq!(wi_bad.status.code(), Some(64));
+    assert!(
+        wi_bad.stdout.is_empty(),
+        "stdout={}",
+        String::from_utf8_lossy(&wi_bad.stdout)
+    );
+    let wi_bad_err = String::from_utf8_lossy(&wi_bad.stderr);
+    assert!(
+        wi_bad_err.contains("no box satisfies --need mem=64g"),
+        "stderr={wi_bad_err}"
+    );
+}

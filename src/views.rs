@@ -777,7 +777,7 @@ pub fn status_text(s: &Snapshot, only: Option<&[String]>) -> String {
         } else if only.is_none() {
             unplaced.push((req, entry));
         } else {
-            let cands = config::candidates(&req.target, &s.boxes);
+            let cands = config::request_candidates(&req.target, &req.kind, req.slots, &s.boxes);
             if cands.iter().any(|c| selected_set.contains(c.as_str())) {
                 unplaced.push((req, entry));
             }

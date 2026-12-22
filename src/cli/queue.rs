@@ -27,6 +27,7 @@ const HISTORY_MIN_WIDTHS: [usize; 6] = [4, 5, 4, 4, 4, 5];
 const QUEUE_VALUE_OPTIONS: &[&str] = &[
     "--any",
     "--tag",
+    "--need",
     "--slots",
     "--est",
     "--label",
@@ -36,7 +37,7 @@ const QUEUE_VALUE_OPTIONS: &[&str] = &[
     "--box",
 ];
 const QUEUE_USAGE: &str = "usage: box-queue [TARGET] [--json] | \
-    --what-if [TARGET] [--any LIST] [--tag TAG]... [--exclusive | --slots N] --est DUR [--json] | \
+    --what-if [TARGET] [--any LIST] [--tag TAG]... [--need K=V]... [--exclusive | --slots N] --est DUR [--json] | \
     --history [--label L] [--json] | \
     cancel <id> [--reason TEXT] | \
     bump <id> [--priority N] | \
@@ -47,7 +48,7 @@ const QUEUE_USAGE: &str = "usage: box-queue [TARGET] [--json] | \
 const QUEUE_HELP: &str = "\
 usage:
   box-queue [TARGET] [--json]
-  box-queue --what-if [TARGET] [--any LIST] [--tag TAG]... [--exclusive | --slots N] --est DUR [--json]
+  box-queue --what-if [TARGET] [--any LIST] [--tag TAG]... [--need K=V]... [--exclusive | --slots N] --est DUR [--json]
   box-queue --history [--label L] [--json]
   box-queue cancel <id> [--reason TEXT]
   box-queue bump <id> [--priority N]
@@ -79,6 +80,7 @@ pub struct QueueArgs {
     pub as_json: bool,
     pub any_list: Option<Vec<String>>,
     pub tags: Vec<String>,
+    pub need: Vec<String>,
     pub exclusive: bool,
     pub slots: Option<usize>,
     pub est_text: Option<String>,
@@ -251,6 +253,7 @@ pub fn parse_queue_args(argv: &[String]) -> BoxResult<QueueArgs> {
     let mut slots: Option<usize> = None;
     let mut any_list: Option<Vec<String>> = None;
     let mut tags: Vec<String> = Vec::new();
+    let mut need: Vec<String> = Vec::new();
     let mut est_text: Option<String> = None;
     let mut label: Option<String> = None;
 
@@ -286,7 +289,10 @@ pub fn parse_queue_args(argv: &[String]) -> BoxResult<QueueArgs> {
             continue;
         }
 
-        if matches!(opt, "--any" | "--tag" | "--slots" | "--est" | "--label") {
+        if matches!(
+            opt,
+            "--any" | "--tag" | "--need" | "--slots" | "--est" | "--label"
+        ) {
             let (val, next_i) = take_opt_value(argv, i, opt, eq_val, has_eq)?;
             i = next_i;
             if val.is_empty() {
@@ -298,6 +304,7 @@ pub fn parse_queue_args(argv: &[String]) -> BoxResult<QueueArgs> {
                     any_list.get_or_insert_with(Vec::new).extend(parts);
                 }
                 "--tag" => tags.push(val.to_string()),
+                "--need" => need.push(val.to_string()),
                 "--slots" => {
                     let parsed: i64 = val
                         .parse()
@@ -327,6 +334,7 @@ pub fn parse_queue_args(argv: &[String]) -> BoxResult<QueueArgs> {
         if target.is_some()
             || any_list.is_some()
             || !tags.is_empty()
+            || !need.is_empty()
             || exclusive
             || slots.is_some()
             || est_text.is_some()
@@ -359,6 +367,7 @@ pub fn parse_queue_args(argv: &[String]) -> BoxResult<QueueArgs> {
             as_json,
             any_list,
             tags,
+            need,
             exclusive,
             slots,
             est_text,
@@ -374,6 +383,9 @@ pub fn parse_queue_args(argv: &[String]) -> BoxResult<QueueArgs> {
     }
     if !tags.is_empty() {
         return Err(BoxError::usage("cannot use --tag without --what-if"));
+    }
+    if !need.is_empty() {
+        return Err(BoxError::usage("cannot use --need without --what-if"));
     }
     if exclusive {
         return Err(BoxError::usage("cannot use --exclusive without --what-if"));
@@ -456,7 +468,7 @@ fn filter_snapshot(snap: &Snapshot, target_boxes: &[String]) -> Snapshot {
     let mut filtered_requests = Vec::new();
     for req in &snap.state.requests {
         if req.state == "waiting" {
-            let cands = config::candidates(&req.target, &snap.boxes);
+            let cands = config::request_candidates(&req.target, &req.kind, req.slots, &snap.boxes);
             if cands.iter().any(|b| target_set.contains(b.as_str())) {
                 filtered_requests.push(req.clone());
             }
@@ -729,6 +741,7 @@ fn main_queue_inner(argv: &[String], env: &HashMap<String, String>) -> BoxResult
     if args.action == "what-if" {
         let est_text = args.est_text.as_deref().unwrap_or("");
         let est_s = parse_est_seconds(est_text)?;
+        let need = config::parse_need(&args.need)?;
         let pid = std::process::id() as i32;
         let me = identity::default_agent(env, pid, None)?;
         let kind = if args.exclusive {
@@ -750,12 +763,16 @@ fn main_queue_inner(argv: &[String], env: &HashMap<String, String>) -> BoxResult
             let now = clock.now();
             let boxes = config::load_boxes(&cdir);
             let qconf = config::load_queue_config(&cdir);
-            let target = config::resolve_target(
+            let target = config::resolve_target_need(
                 args.target.as_deref(),
                 args.any_list.as_deref(),
                 &args.tags,
+                &need,
                 &boxes,
             )?;
+            if let Some(msg) = config::need_refusal(&target, kind, req_slots, &boxes) {
+                return Err(BoxError::usage(msg));
+            }
             let state = locked.load();
             let running = cleanup::collect_running(&state, &boxes, &sdir, now, &qconf);
             (now, boxes, qconf, target, state, running)
@@ -972,7 +989,7 @@ fn main_queue_inner(argv: &[String], env: &HashMap<String, String>) -> BoxResult
                 .lock_exclusive()
                 .map_err(|e| BoxError::refused(format!("cannot lock queue: {e}")))?;
             let boxes = config::load_boxes(&cdir);
-            let new_target = config::resolve_target(Some(box_arg), None, &[], &boxes)?;
+            let mut new_target = config::resolve_target(Some(box_arg), None, &[], &boxes)?;
             let mut state = locked.load();
             let req = state
                 .find_mut(req_id)
@@ -982,6 +999,10 @@ fn main_queue_inner(argv: &[String], env: &HashMap<String, String>) -> BoxResult
                     "{} is not in the waiting state ({})",
                     req.id, req.state
                 )));
+            }
+            new_target.need = req.target.need.clone();
+            if let Some(msg) = config::need_refusal(&new_target, &req.kind, req.slots, &boxes) {
+                return Err(BoxError::usage(msg));
             }
             req.target = new_target.clone();
             req.frozen = false;
@@ -1033,7 +1054,8 @@ fn main_queue_inner(argv: &[String], env: &HashMap<String, String>) -> BoxResult
                             req.id, req.agent
                         )));
                     }
-                    let cand_names = config::candidates(&req.target, &boxes);
+                    let cand_names =
+                        config::request_candidates(&req.target, &req.kind, req.slots, &boxes);
                     if cand_names.is_empty() {
                         return Err(BoxError::usage(format!(
                             "no box matches {}",
@@ -1090,4 +1112,40 @@ fn main_queue_inner(argv: &[String], env: &HashMap<String, String>) -> BoxResult
     }
 
     Err(BoxError::usage(format!("unknown action '{}'", args.action)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::errors::EX_USAGE;
+
+    fn vec_s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn test_parse_queue_args_need() {
+        let ok = parse_queue_args(&vec_s(&[
+            "--what-if",
+            "--need",
+            "os=linux",
+            "--need",
+            "mem=20g",
+            "--est",
+            "30m",
+        ]))
+        .unwrap();
+        assert_eq!(ok.action, "what-if");
+        assert_eq!(ok.need, vec!["os=linux".to_string(), "mem=20g".to_string()]);
+        assert_eq!(ok.est_text.as_deref(), Some("30m"));
+
+        let err_no_wi = parse_queue_args(&vec_s(&["--need", "os=linux"])).unwrap_err();
+        assert_eq!(err_no_wi.code, EX_USAGE);
+        assert_eq!(err_no_wi.message, "cannot use --need without --what-if");
+
+        let err_hist =
+            parse_queue_args(&vec_s(&["--history", "--need", "os=linux"])).unwrap_err();
+        assert_eq!(err_hist.code, EX_USAGE);
+        assert_eq!(err_hist.message, "option is not valid with --history");
+    }
 }

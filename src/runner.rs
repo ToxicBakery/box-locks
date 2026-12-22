@@ -168,10 +168,12 @@ pub fn validate(
         )));
     }
 
-    let target = config::resolve_target(
+    let need = config::parse_need(&args.need)?;
+    let target = config::resolve_target_need(
         args.positional.as_deref(),
         args.any_list.as_deref(),
         &args.tags,
+        &need,
         boxes,
     )?;
     if let Some(ref pref) = args.prefer {
@@ -225,7 +227,11 @@ pub fn validate(
         0
     };
 
-    let cand_names = config::candidates(&target, boxes);
+    if let Some(msg) = config::need_refusal(&target, &args.kind, slots, boxes) {
+        return Err(BoxError::usage(msg));
+    }
+
+    let cand_names = config::request_candidates(&target, &args.kind, slots, boxes);
     let capable_names: Vec<&String> = if args.kind == "shared" {
         let fit: Vec<&String> = cand_names
             .iter()
@@ -320,7 +326,9 @@ fn request_boxes(req: &Request, boxes: &BTreeMap<String, BoxConfig>) -> BTreeSet
             }
         }
     }
-    config::candidates(&req.target, boxes).into_iter().collect()
+    config::request_candidates(&req.target, &req.kind, req.slots, boxes)
+        .into_iter()
+        .collect()
 }
 
 /// Add a validated request to queue.json under the exclusive lock.
@@ -343,7 +351,7 @@ pub fn submit(
         Some(p) => Some(config::resolve_box(p, boxes)?),
         None => None,
     };
-    let cands = config::candidates(&v.target, boxes);
+    let cands = config::request_candidates(&v.target, &v.kind, v.slots, boxes);
     let cand_set: BTreeSet<String> = cands.iter().cloned().collect();
 
     let mut locked = store
@@ -354,7 +362,7 @@ pub fn submit(
     let rnow = real_now();
     cleanup::cleanup(&mut state, boxes, state_dir, now, rnow, qconf, None);
 
-    if let Some(drain_text) = config::drain_refusal(&v.target, boxes) {
+    if let Some(drain_text) = config::drain_refusal(&v.target, &v.kind, v.slots, boxes) {
         return Err(BoxError::new(EX_CANCELLED, drain_text));
     }
 
@@ -609,7 +617,7 @@ fn wait_expired_message(
     lock_reason: Option<&str>,
 ) -> String {
     let wait_until = req.wait_until.expect("wait_until must be Some");
-    let cands = config::candidates(&req.target, boxes);
+    let cands = config::request_candidates(&req.target, &req.kind, req.slots, boxes);
 
     if wait_until <= req.submitted {
         let box_name: Option<&str> = entry
@@ -826,7 +834,12 @@ impl<'a> Waiter<'a> {
             self.last_epoch = Some(state.reset_epoch);
         }
 
-        if let Some(drain_text) = config::drain_refusal(&self.request.target, &boxes) {
+        if let Some(drain_text) = config::drain_refusal(
+            &self.request.target,
+            &self.request.kind,
+            self.request.slots,
+            &boxes,
+        ) {
             state.requests.retain(|r| r.id != req_id);
             state
                 .tombstones
@@ -1428,5 +1441,51 @@ mod tests {
         assert_eq!(timeout_est("gtimeout 85m bash run.sh"), Some(5100));
         assert_eq!(timeout_est("gtimeout -k 60 5m true"), Some(300));
         assert_eq!(timeout_est("echo timeout 5m"), None);
+    }
+
+    #[test]
+    fn test_validate_need() {
+        let mut w1 = BoxConfig::default_for("worker-01");
+        w1.mode = "shared".to_string();
+        w1.os = "linux".to_string();
+        w1.arch = "x86_64".to_string();
+        w1.mem_gb = Some(32);
+        w1.slots = 2;
+
+        let mut mac = BoxConfig::default_for("macos-01");
+        mac.mode = "shared".to_string();
+        mac.os = "darwin".to_string();
+        mac.arch = "arm64".to_string();
+        mac.mem_gb = Some(32);
+        mac.slots = 2;
+
+        let mut boxes = BTreeMap::new();
+        boxes.insert("worker-01".to_string(), w1);
+        boxes.insert("macos-01".to_string(), mac);
+        let qconf = QueueConfig::default();
+
+        let bad_args = RunArgs {
+            need: vec!["mem=64g".to_string()],
+            kind: "shared".to_string(),
+            est_text: Some("5m".to_string()),
+            cmd: "true".to_string(),
+            ..RunArgs::default()
+        };
+        let err = validate(&bad_args, &boxes, &qconf).unwrap_err();
+        assert_eq!(err.code, EX_USAGE);
+        assert!(err.message.starts_with("no box satisfies --need"));
+
+        let ok_args = RunArgs {
+            need: vec!["arch=arm64".to_string()],
+            kind: "shared".to_string(),
+            est_text: Some("5m".to_string()),
+            cmd: "true".to_string(),
+            ..RunArgs::default()
+        };
+        let val = validate(&ok_args, &boxes, &qconf).unwrap();
+        assert_eq!(val.target.boxes, None);
+        assert_eq!(val.target.cls, None);
+        assert!(val.target.tags.is_empty());
+        assert_eq!(val.target.need.arch.as_deref(), Some("arm64"));
     }
 }

@@ -374,7 +374,9 @@ fn main_mode_inner(argv: &[String], env: &HashMap<String, String>) -> BoxResult<
             let mut drained = false;
             for req in state.requests.drain(..) {
                 if req.state == "waiting" {
-                    if let Some(text) = config::drain_refusal(&req.target, &new_boxes) {
+                    if let Some(text) =
+                        config::drain_refusal(&req.target, &req.kind, req.slots, &new_boxes)
+                    {
                         drain_lines.push(format!(
                             "box: {} (agent {}) left the queue: {text}",
                             req.id, req.agent

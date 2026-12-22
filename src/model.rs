@@ -575,6 +575,7 @@ pub struct RunArgs {
     pub positional: Option<String>,
     pub any_list: Option<Vec<String>>,
     pub tags: Vec<String>,
+    pub need: Vec<String>,
     pub kind: String,
     pub slots: Option<usize>,
     pub est_text: Option<String>,

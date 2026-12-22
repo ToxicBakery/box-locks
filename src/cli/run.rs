@@ -22,6 +22,7 @@ const FLAG_OPTIONS: &[&str] = &["--exclusive", "--light", "--allow-io", "--quiet
 const VALUE_OPTIONS: &[&str] = &[
     "--any",
     "--tag",
+    "--need",
     "--slots",
     "--est",
     "--wait",
@@ -44,11 +45,13 @@ usage: box-run [TARGET] [OPTIONS] -- <command ...>
 
 Run a command on a compute box through the queue.
 
-Targets (give one box, @class, --any, or --tag):
+Targets (give one box, @class, --any, --tag, or --need):
   <box>                Run on this box only (box name or host alias).
   @<class>             Run on any box of this class.
   --any BOX1,BOX2,...  Run on any box in the list.
   --tag TAG            Require this box tag (can repeat; can combine with @class).
+  --need K=V[,K=V]     Require box facts: os, arch, mem (20g, 512m), threads.
+                       Use it with a target, or alone to select from all boxes.
 
 Options:
   --est DUR            Run-time estimate on the box (required).
@@ -90,6 +93,7 @@ pub fn parse_run_args(argv: &[String]) -> BoxResult<RunArgs> {
     let mut positional: Option<String> = None;
     let mut any_list: Option<Vec<String>> = None;
     let mut tags: Vec<String> = Vec::new();
+    let mut need: Vec<String> = Vec::new();
     let mut seen_exclusive = false;
     let mut seen_light = false;
     let mut slots: Option<usize> = None;
@@ -168,6 +172,7 @@ pub fn parse_run_args(argv: &[String]) -> BoxResult<RunArgs> {
                     any_list.get_or_insert_with(Vec::new).extend(parts);
                 }
                 "--tag" => tags.push(val.to_string()),
+                "--need" => need.push(val.to_string()),
                 "--slots" => {
                     let parsed: i64 = val
                         .parse()
@@ -231,6 +236,9 @@ pub fn parse_run_args(argv: &[String]) -> BoxResult<RunArgs> {
         if !tags.is_empty() {
             return Err(BoxError::usage("cannot use --tag with --light"));
         }
+        if !need.is_empty() {
+            return Err(BoxError::usage("cannot use --need with --light"));
+        }
         if positional.as_deref().is_some_and(|p| p.starts_with('@')) {
             return Err(BoxError::usage("cannot use a class target with --light"));
         }
@@ -252,6 +260,7 @@ pub fn parse_run_args(argv: &[String]) -> BoxResult<RunArgs> {
         positional,
         any_list,
         tags,
+        need,
         kind,
         slots,
         est_text,
@@ -397,4 +406,35 @@ fn run_inner(argv: &[String], env: &HashMap<String, String>) -> BoxResult<i32> {
     }
     runner::finish(&store, &sdir, started, rc, &reason, &clock);
     Ok(rc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vec_s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn test_parse_run_args_need() {
+        let args = parse_run_args(&vec_s(&[
+            "--need", "a=b", "--need", "c=d", "--est", "5m", "--", "true",
+        ]))
+        .unwrap();
+        assert_eq!(args.need, vec!["a=b".to_string(), "c=d".to_string()]);
+        assert_eq!(args.positional, None);
+
+        let err = parse_run_args(&vec_s(&[
+            "worker-01",
+            "--light",
+            "--need",
+            "os=linux",
+            "--",
+            "true",
+        ]))
+        .unwrap_err();
+        assert_eq!(err.code, EX_USAGE);
+        assert_eq!(err.message, "cannot use --need with --light");
+    }
 }
