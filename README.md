@@ -71,6 +71,8 @@ The guard checks heredocs, `$()` substitutions, backticks, `bash -c`, and wrappe
 - Blocks owner actions (`box-mode`, `box-queue bump|move|retarget`, `box-queue set --limit-free`, `box-config check`, and any extra commands in `owner_commands`) without `BOX_LEAD_ADMIN=1`.
 - Enforces `local_guard=enforce` (or `warn`) in `queue.conf` so direct local commands must use `box-run <local_box>`, with optional `local_guard_exempt` and `local_guard_eval_exempt` lists.
 
+`config/examples/hooks/` has example hook entries for Claude Code (`settings.json`) and Antigravity (`hooks.json`), and the `queue.conf` keys that make the box commands mandatory.
+
 ### Native Linux and macOS Support
 
 - **Linux**: Reads process state, start ticks, parent PID, and session ID from `/proc/<pid>/stat` and `/proc/<pid>/comm`.
