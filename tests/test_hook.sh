@@ -183,7 +183,11 @@ t 0 "echo 'run box-mode only as the owner'"
 t 0 "grep -n 'box-config check' docs/plan.md"
 
 # Block message contents.
-t_msg 2 "ssh $H uptime" "Boxes: macos-01, ${H}."
+t_msg 2 "ssh $H uptime" "Boxes:"
+t_msg 2 "ssh $H uptime" "  macos-01: class=macos-01 os=linux"
+t_msg 2 "ssh $H uptime" "  ${H}: class=${H} os=linux"
+t_msg 2 "ssh $H uptime" "--any BOX1,BOX2"
+t_msg 2 "ssh $H uptime" "--need arch=x86_64,mem=20g"
 t_msg 2 "ssh $H uptime" "--est DUR"
 t_msg 2 "ssh $H uptime" "@class"
 t_msg 2 "ssh $H uptime" "box-queue --what-if"
@@ -193,7 +197,7 @@ t_msg 2 "ssh $H uptime" "--wait DUR"
 active_conf="$extra_conf"
 t 2 "ssh $H2 ls"
 t 2 "ssh $M12 ls"
-t_msg 2 "ssh $H2 ls" "Boxes: macos-01, ${H}, ${H2}."
+t_msg 2 "ssh $H2 ls" "  ${H2}: class=${H2} os=linux"
 
 # Comma-separated hosts and box name from file name only.
 active_conf="$comma_conf"

@@ -1,6 +1,6 @@
 //! Quote-aware shell command guard for box-guard and box-guard-agy.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use regex::Regex;
 use serde_json::{json, Value};
 
-use crate::config::strip_inline_comment;
+use crate::config::{self, strip_inline_comment, BoxConfig};
 
 const BOX_COMMANDS: &[&str] = &[
     "box-run",
@@ -1301,12 +1301,11 @@ pub fn check_command(cmd: &str, cfg: &GuardConfig, enforce_local: Option<bool>) 
 }
 
 /// Format the stderr refusal text for a blocked command.
-pub fn format_block_message(cfg: &GuardConfig, result: &GuardResult) -> String {
-    let box_list = if cfg.box_names.is_empty() {
-        "none".to_string()
-    } else {
-        cfg.box_names.join(", ")
-    };
+pub fn format_block_message(
+    cfg: &GuardConfig,
+    result: &GuardResult,
+    boxes: &BTreeMap<String, BoxConfig>,
+) -> String {
     let local_target = if cfg.local_box.is_empty() {
         "<local-box>"
     } else {
@@ -1335,9 +1334,34 @@ pub fn format_block_message(cfg: &GuardConfig, result: &GuardResult) -> String {
         "                                                  run a shared job; waits in the queue with --wait DUR".to_string(),
         "  box-run <box|@class> --exclusive --est DUR [--wait DUR] -- '<cmd>'".to_string(),
         "                                                  run an exclusive job (uses all slots of the box)".to_string(),
+        "  box-run --any BOX1,BOX2 --est DUR [--wait DUR] -- '<cmd>'".to_string(),
+        "                                                  run on the box of the list that can start first".to_string(),
+        "  box-run --need arch=x86_64,mem=20g --est DUR [--wait DUR] -- '<cmd>'".to_string(),
+        "                                                  run on a box that satisfies the need (os, arch, mem, threads)".to_string(),
         "  box-run <box> --light -- '<cmd>'                run a short check (60 s limit)".to_string(),
         "  box-cp <box> -- rsync|scp <args>                copy files to or from a box".to_string(),
-        format!("Boxes: {box_list}. The owner sets the mode with box-mode (off, hold, drain, shared, exclusive-only)."),
+    ]);
+    if !boxes.is_empty() {
+        lines.push("Boxes:".to_string());
+        for (name, box_cfg) in boxes {
+            let mut bparts = vec![format!("class={}", box_cfg.cls)];
+            if !box_cfg.tags.is_empty() {
+                bparts.push(format!("tags={}", box_cfg.tags.join(",")));
+            }
+            bparts.push(box_cfg.facts_text());
+            lines.push(format!("  {name}: {}", bparts.join(" ")));
+        }
+    } else if !cfg.box_names.is_empty() {
+        lines.push("Boxes:".to_string());
+        for name in &cfg.box_names {
+            lines.push(format!("  {name}"));
+        }
+    } else {
+        lines.push("Boxes: none".to_string());
+    }
+    lines.extend([
+        "Name one box only when the job needs that box. If not, use --any, @class, or --need.".to_string(),
+        "The owner sets the mode with box-mode (off, hold, drain, shared, exclusive-only).".to_string(),
         "If box-run refuses a job, do not use a different way to connect to the box.".to_string(),
     ]);
     lines.join("\n") + "\n"
@@ -1412,7 +1436,8 @@ pub fn main_guard(args: &[String], env: &HashMap<String, String>, force_agy: boo
     let res = check_command(&cmd, &cfg, None);
 
     if res.blocked {
-        let msg = format_block_message(&cfg, &res);
+        let boxes = config::load_boxes(&conf_dir);
+        let msg = format_block_message(&cfg, &res, &boxes);
         if agy_mode {
             let out = json!({
                 "decision": "deny",
@@ -1522,5 +1547,82 @@ mod tests {
         assert!(check_command("caffeinate -i ls", &cfg_enf, None).blocked);
         assert!(check_command("arch -arm64 ls", &cfg_enf, None).blocked);
         assert!(check_command("taskpolicy -b ls", &cfg_enf, None).blocked);
+    }
+
+    #[test]
+    fn test_format_block_message_with_boxes_and_alignment() {
+        let cfg = test_cfg("off");
+        let res = GuardResult {
+            blocked: true,
+            reason: "a direct ssh, scp, or rsync to a compute box".to_string(),
+            hint: String::new(),
+            warnings: Vec::new(),
+        };
+
+        let mut w1 = BoxConfig::default_for("worker-01");
+        w1.cls = "worker".to_string();
+        w1.tags = vec!["gpu".to_string()];
+        w1.os = "linux".to_string();
+        w1.arch = "x86_64".to_string();
+        w1.mem_gb = Some(64);
+        w1.slot_threads = Some(8);
+        w1.slot_mem_gb = Some(32);
+
+        let mut mac = BoxConfig::default_for("macos-01");
+        mac.cls = "macos".to_string();
+        mac.os = "darwin".to_string();
+
+        let mut boxes = BTreeMap::new();
+        boxes.insert("worker-01".to_string(), w1);
+        boxes.insert("macos-01".to_string(), mac);
+
+        let msg = format_block_message(&cfg, &res, &boxes);
+        assert!(msg.contains(
+            "Boxes:\n  macos-01: class=macos os=darwin\n  worker-01: class=worker tags=gpu os=linux arch=x86_64 mem=64G slot=8t/32G\n"
+        ));
+        assert!(msg.contains("  box-run --any BOX1,BOX2 --est DUR [--wait DUR] -- '<cmd>'"));
+        assert!(msg.contains("  box-run --need arch=x86_64,mem=20g --est DUR [--wait DUR] -- '<cmd>'"));
+        assert!(msg.contains("Name one box only when the job needs that box."));
+
+        let descs = [
+            "show box modes, slots, and queue",
+            "show the full queue and ETAs",
+            "get an ETA without a submit",
+            "run a short local command (60 s limit)",
+            "run a shared job; waits in the queue with --wait DUR",
+            "run an exclusive job (uses all slots of the box)",
+            "run on the box of the list that can start first",
+            "run on a box that satisfies the need (os, arch, mem, threads)",
+            "run a short check (60 s limit)",
+            "copy files to or from a box",
+        ];
+        for desc in descs {
+            let line = msg
+                .lines()
+                .find(|l| l.contains(desc))
+                .unwrap_or_else(|| panic!("description absent: {desc}"));
+            assert_eq!(line.find(desc), Some(50), "bad column for: {line}");
+        }
+    }
+
+    #[test]
+    fn test_format_block_message_empty_boxes_fallbacks() {
+        let res = GuardResult {
+            blocked: true,
+            reason: "a direct ssh, scp, or rsync to a compute box".to_string(),
+            hint: String::new(),
+            warnings: Vec::new(),
+        };
+        let empty_boxes: BTreeMap<String, BoxConfig> = BTreeMap::new();
+
+        let mut cfg_names = test_cfg("off");
+        cfg_names.box_names = vec!["macos-01".to_string(), "worker-01".to_string()];
+        let msg_names = format_block_message(&cfg_names, &res, &empty_boxes);
+        assert!(msg_names.contains("Boxes:\n  macos-01\n  worker-01\n"));
+
+        let mut cfg_none = test_cfg("off");
+        cfg_none.box_names.clear();
+        let msg_none = format_block_message(&cfg_none, &res, &empty_boxes);
+        assert!(msg_none.contains("Boxes: none\n"));
     }
 }

@@ -403,6 +403,40 @@ pub fn queue_json(s: &Snapshot) -> Value {
                     .collect(),
             ),
         );
+        bmap.insert("os".to_string(), Value::String(box_cfg.os.clone()));
+        bmap.insert(
+            "arch".to_string(),
+            if box_cfg.arch.is_empty() {
+                Value::Null
+            } else {
+                Value::String(box_cfg.arch.clone())
+            },
+        );
+        bmap.insert(
+            "mem_gb".to_string(),
+            box_cfg.total_mem_gb().map(Value::from).unwrap_or(Value::Null),
+        );
+        bmap.insert(
+            "threads".to_string(),
+            box_cfg
+                .total_threads()
+                .map(|n| Value::from(n as u64))
+                .unwrap_or(Value::Null),
+        );
+        bmap.insert(
+            "slot_threads".to_string(),
+            box_cfg
+                .effective_slot_threads()
+                .map(|n| Value::from(n as u64))
+                .unwrap_or(Value::Null),
+        );
+        bmap.insert(
+            "slot_mem_gb".to_string(),
+            box_cfg
+                .effective_slot_mem_gb()
+                .map(Value::from)
+                .unwrap_or(Value::Null),
+        );
         bmap.insert("mode".to_string(), Value::String(box_cfg.mode.clone()));
         bmap.insert("mode_until".to_string(), opt_iso_val(box_cfg.mode_until));
         bmap.insert(
@@ -475,6 +509,7 @@ fn format_box_header(box_cfg: &BoxConfig, now: f64) -> String {
     if !box_cfg.tags.is_empty() {
         parts.push(format!("tags={}", box_cfg.tags.join(",")));
     }
+    parts.push(box_cfg.facts_text());
     if !box_cfg.perf_epoch.is_empty() {
         parts.push(format!("epoch={}", box_cfg.perf_epoch));
     }
@@ -1013,4 +1048,100 @@ pub fn queue_text(s: &Snapshot) -> String {
     }
 
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_box_header_with_and_without_facts() {
+        let mut w1 = BoxConfig::default_for("worker-01");
+        w1.mode = "shared".to_string();
+        w1.slots = 2;
+        w1.cls = "worker".to_string();
+        w1.tags = vec!["gpu".to_string()];
+        w1.os = "linux".to_string();
+        w1.arch = "x86_64".to_string();
+        w1.mem_gb = Some(64);
+        w1.slot_threads = Some(8);
+        w1.slot_mem_gb = Some(32);
+        w1.perf_epoch = "2026-12-13b".to_string();
+        assert_eq!(
+            format_box_header(&w1, 1000.0),
+            "worker-01: mode=shared slots=2 class=worker tags=gpu os=linux arch=x86_64 mem=64G slot=8t/32G epoch=2026-12-13b"
+        );
+
+        let mut mac = BoxConfig::default_for("macos-01");
+        mac.mode = "shared".to_string();
+        mac.slots = 2;
+        mac.cls = "macos".to_string();
+        mac.os = "darwin".to_string();
+        assert_eq!(
+            format_box_header(&mac, 1000.0),
+            "macos-01: mode=shared slots=2 class=macos os=darwin"
+        );
+
+        let w2 = BoxConfig::default_for("worker-02");
+        assert_eq!(
+            format_box_header(&w2, 1000.0),
+            "worker-02: mode=off slots=2 class=worker-02 os=linux"
+        );
+    }
+
+    #[test]
+    fn test_queue_json_box_facts() {
+        let mut w1 = BoxConfig::default_for("worker-01");
+        w1.mode = "shared".to_string();
+        w1.slots = 2;
+        w1.cls = "worker".to_string();
+        w1.os = "linux".to_string();
+        w1.arch = "x86_64".to_string();
+        w1.threads = Some(16);
+        w1.mem_gb = Some(64);
+        w1.slot_threads = Some(8);
+        w1.slot_mem_gb = Some(32);
+
+        let w2 = BoxConfig::default_for("worker-02");
+
+        let mut boxes = BTreeMap::new();
+        boxes.insert("worker-01".to_string(), w1);
+        boxes.insert("worker-02".to_string(), w2);
+
+        let snap = Snapshot {
+            now: 1_700_000_000.0,
+            boxes,
+            qconf: QueueConfig::default(),
+            state: QueueState::default(),
+            running: Vec::new(),
+            plan: Plan::default(),
+            slots: BTreeMap::new(),
+            light: BTreeMap::new(),
+            light_stats: BTreeMap::new(),
+            copies: BTreeMap::new(),
+        };
+
+        let val = queue_json(&snap);
+        assert_eq!(val["version"], 1);
+        let box_arr = val["boxes"].as_array().unwrap();
+        assert_eq!(box_arr.len(), 2);
+
+        let b1 = &box_arr[0];
+        assert_eq!(b1["name"], "worker-01");
+        assert_eq!(b1["os"], "linux");
+        assert_eq!(b1["arch"], "x86_64");
+        assert_eq!(b1["mem_gb"], 64);
+        assert_eq!(b1["threads"], 16);
+        assert_eq!(b1["slot_threads"], 8);
+        assert_eq!(b1["slot_mem_gb"], 32);
+
+        let b2 = &box_arr[1];
+        assert_eq!(b2["name"], "worker-02");
+        assert_eq!(b2["os"], "linux");
+        assert!(b2["arch"].is_null());
+        assert!(b2["mem_gb"].is_null());
+        assert!(b2["threads"].is_null());
+        assert!(b2["slot_threads"].is_null());
+        assert!(b2["slot_mem_gb"].is_null());
+    }
 }
