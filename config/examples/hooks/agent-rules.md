@@ -1,7 +1,7 @@
 # Compute boxes
 
 Run all shell commands through the box lock tools.
-`box-status` lists each box, its class, its tags, and its mode.
+`box-status` lists each box, its class, its tags, its mode, and its facts (`os`, `arch`, `mem`, `slot`, and `gpus`).
 
 - For a short local command (60 s limit), run `box-run workstation --light -- '<cmd>'`.
 - Put pipes, chains, and `$(...)` inside single quotes after `--` so they run on the box.
@@ -14,8 +14,13 @@ Run all shell commands through the box lock tools.
 Do not pin a job to `workstation` only because its files are there. Copy the files that the job needs.
 
 - Use a class (`box-run @worker`) or a list (`box-run --any workstation,worker-01`) when the command works on each box.
+- Use `--need` (for example `box-run --need arch=x86_64,mem=20g`) when the job needs box facts and not a specific box.
+- Check the box facts (`os`, `arch`, `mem`, `slot`, and `gpus`) with `box-status`. A need for memory or threads compares with one slot share, or with the full box for `--exclusive`.
+- Use `gpu=TYPE` (`amd`, `nvidia`, `intel`, `apple`), `gpu=any`, or `vram=SIZE` with `--need`. Both `gpu` and `vram` match on the same GPU. `vram` compares with the full memory of that GPU.
+- `--need gpu=` selects a box, but it does not reserve the GPU. Two shared jobs can use one GPU at the same time. Use `--exclusive` when the job must have the GPU with no other queue job on the box.
 - Make sure that the box has the correct architecture, sufficient memory, and the necessary tools.
 - Before you pin a job, compare the start times: `box-queue --what-if workstation --est DUR` and `box-queue --what-if @worker --est DUR`.
+- `box-run` prints a hint when a pinned request can start earlier on a different box.
 
 Pin a job to one box only for one of these reasons:
 

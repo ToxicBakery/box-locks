@@ -116,7 +116,12 @@ mode=shared                     # shared | exclusive-only | drain | hold | off
 mode_until=                     # optional ISO time: the owner expects this mode to end then
 mode_note=                      # optional text for box-status, for example "BIOS work"
 os=linux                        # linux | darwin (selects the copy tool default and the shell path)
-threads=32                      # information for agents; the scheduler does not use it
+arch=x86_64                     # optional: x86_64 | arm64 (aliases amd64, aarch64)
+threads=32                      # total CPU threads; used by --need and slot shares
+mem_gb=64                       # optional: total memory in GB
+slot_threads=                   # optional override for threads per slot (default: threads / slots)
+slot_mem_gb=                    # optional override for memory per slot in GB (default: mem_gb / slots)
+gpus=                           # optional: GPU list TYPE[:MEM],... or "none" (absent = not known)
 perf_epoch=2026-12-13b          # changes when BIOS, governor, or case changes timing
 light_max=3                     # concurrent light jobs
 max_est_shared=12h              # longest estimate for a shared job on this box
@@ -132,6 +137,12 @@ Rules:
 - `class` is one word. Two worker boxes have `class=worker`. The Mac has `class=macos`.
 - `tags` tell per-box facts that some work needs. Examples: `gpu` (the box with the
   printed case, for the thermal benchmark), `cpu`, `bench-data`.
+- `arch` accepts `x86_64` or `arm64` (`amd64` and `aarch64` normalize to them). `mem_gb` is
+  the total box memory in GB. `slot_threads` and `slot_mem_gb` override the default share
+  (`threads / slots` and `mem_gb / slots`). `box-config check` rejects a slot share times
+  `slots` above the box total. `gpus` lists `TYPE[:MEM]` items (`amd`, `nvidia`, `intel`,
+  `apple`) in index order from 0, or `none` for no GPU. An absent `gpus` key means the GPU
+  state is not known.
 - `perf_epoch` is a short text. `box-run` writes it in its start line, so that a timed result
   records the box and its setup. Change it when the BIOS profile, the power limit, the
   governor, or the case changes. Bench compares timings only within one box and one epoch.
@@ -160,6 +171,9 @@ light_timeout=60s
 light_rate=20/10m        # light jobs for each agent
 copy_timeout=30m
 copy_max=2
+pin_hint=on              # on | off: hint when another box can start a pinned shared request earlier
+pin_hint_min=5m          # minimum time the other box must be earlier for the pin hint
+est_hint_low=0.5         # real/est ratio below which box-run prints a low-estimate hint (0 = off)
 ```
 
 ### 2.4 queue.json
@@ -211,9 +225,11 @@ Fields:
 - `agent`: the fairness key (section 3.4).
 - `kind`: `shared` or `exclusive`. Light jobs and copies are not in the queue (section 7).
 - `slots`: 1 for shared; the slot count of the box for exclusive (set at placement).
-- `target`: `boxes` (a list of box names, or null), `class` (a class name, or null), and
-  `tags` (a list, maybe empty). A box is a candidate when it is in `boxes` (if set), has the
-  `class` (if set), and has all `tags`. A target with one box in `boxes` is a pinned request.
+- `target`: `boxes` (a list of box names, or null), `class` (a class name, or null), `tags`
+  (a list, maybe empty), and an optional `need` object. `need` holds only the active keys
+  among `os`, `arch`, `mem_mb`, `threads`, `gpu`, and `vram_mb`, and is absent when empty.
+  A box is a candidate when it matches `boxes`, `class`, and `tags` and satisfies `need`.
+  A target with one box in `boxes` and no `class` is a pinned request.
 - `sub`: a sub-order among requests with equal `priority` (for `box-queue move`).
 - `reserved_box`: set when the request becomes frozen (section 3.2). Null before.
 - `reset_epoch`: increases by 1 each time the cleanup must start an empty queue (section 2.6).
@@ -391,12 +407,13 @@ plan(now, boxes, requests):
                   = NEVER         if mode in (hold, off) and (mode_until is empty or <= now)
     order = sort waiting requests by (-priority, sub, frozen, round, seq)
     for r in order:
+        cands = filter candidates(r) by need_miss; if empty: r.plan = {box: none, eta: unknown, reason: "no box satisfies the need: ..."}; continue
         if r.kind == shared and agent_shared_slots(r.agent) >= max_slots_per_agent
                 and not r.limit_free:
             r.plan = {box: none, eta: unknown, reason: "agent limit"}   # no reservation
             continue
         best = none
-        for b in candidates(r):           # target, sticky box, mode, max_est filters
+        for b in cands:                   # sticky box, mode, max_est filters
             if b.mode == exclusive-only and r.kind == shared: continue
             if b.open_at == NEVER: continue
             if r.est > b.max_est(r.kind): continue
@@ -427,6 +444,9 @@ planned_end(job):
 `planned_end` of an overrun job moves forward in whole steps (6 min for a 60 min job), not on
 each pass, so the waiters do not print a new ETA each 5 s. It never moves past the hard limit
 plus `stop_margin` (95 s: the 60 s remote kill delay, plus the 30 s local guard, plus one pass).
+
+If no candidate box passes `need_miss`, the plan sets `reason` to `no box satisfies the need: ...`
+with each cause and makes no reservation.
 
 A request that the per-agent limit blocks gets no reservation, so it does not block requests
 of other agents behind it (example E10). Its displayed ETA is the planned end of the first
@@ -641,12 +661,24 @@ At submit time, before the request enters the queue:
 
 ### 4.4 Estimates feed the ETAs
 
-- The plan uses `est` for queued requests and `planned_end` for running jobs (section 3.5).
-- `history.jsonl` records `est_s`, the real run time, the exit code, the agent, the label, and
-  the box. `box-queue --history [--label L]` shows the ratio real/est. If the last 5 jobs of a
-  label have a median ratio above 1.2, `box-run` prints a hint at submit time:
+- The plan uses `est` for queued requests and `planned_end` for active jobs (section 3.5).
+- `history.jsonl` records `est_s`, `real_s`, `rc`, `agent`, `label`, `box`, `target`, `pinned`,
+  `submitted`, and `wait_s`.
+- `box-queue --history [--label L]` shows `real/est` ratios. When entries have `pinned` data,
+  it adds a summary line:
+  `pinned: 6 of 10 jobs (60%); median wait: pinned 12m, other 2m`.
+- If the last 5 jobs of a label have a median ratio above 1.2, `box-run` prints a hint at
+  submit time:
   `box: hint: jobs with label 'suite3' ran 1.4x their estimate; consider --est 2h`.
-  The scheduler does not change estimates itself. The agent stays responsible.
+- Two low-estimate hints use `est_hint_low` (default `0.5`; `0` turns both off). At submit,
+  when `--est` is above 10 min, `box-run` reads `recent_ok(label, 5)` (jobs with `rc == 0`).
+  If at least 3 jobs have a median ratio below `est_hint_low`, it prints a hint with a smaller
+  `--est`:
+  `box: hint: jobs with label 'build' ran 0.21x their estimate (median 12m40s); consider --est 20m`.
+- At job end, when a successful job (`rc == 0`, reason `done`) finishes below `est_hint_low`
+  of an estimate above 10 min, `box-run` prints:
+  `box: q41 ran 4m10s of its 1h estimate (0.07x); give a smaller --est for this work`.
+- The scheduler does not change estimates itself. The agent stays responsible.
 
 ## 5. Waiting and polling
 
@@ -676,24 +708,25 @@ The start line goes to stdout and stderr, so the job log records the box and the
 - `box-status [target]`: as now, plus the queue. Example:
 
 ```
-worker-01: mode=shared slots=2 class=worker tags=gpu epoch=2026-12-13b
+worker-01: mode=shared slots=2 class=worker tags=gpu os=linux arch=x86_64 mem=64G slot=8t/32G gpus=nvidia:24g epoch=2026-12-13b
   slot 1: S1 q158 agent=A shared label='plate' since 10:00 est 40m (ends 10:40)
   slot 2: free
   queue: 1) q160 C exclusive 30m (pinned)  ETA 10:40
          2) q162 B shared 45m (@worker)       ETA 11:10
-worker-02: mode=shared slots=2 class=worker tags=cpu epoch=2026-12-13b
+worker-02: mode=shared slots=2 class=worker tags=cpu os=linux arch=x86_64 mem=64G slot=8t/32G epoch=2026-12-13b
   slots 1-2: F1 q161 agent=A exclusive label='suite3' since 10:00 est 90m (ends 11:30)
   queue: (empty)
-mac: mode=shared slots=2 class=macos
+macos-01: mode=shared slots=2 class=macos os=darwin arch=arm64 mem=32G slot=16G
   slot 1: M1 q163 agent=B shared label='mac-build' since 10:00 est 20m (ends 10:20)
   slot 2: free
 ```
 
 - `box-queue [target] [--json]`: the full queue, all boxes, in scheduler order, with probable
   box, position, ETA, latest ETA, reason (if blocked), and the running jobs.
-- `box-queue --what-if [TARGET] [--any LIST] [--tag TAG] [--exclusive] --est DUR [--json]`: the ETA that a new request
-  would get now, without a submit. An agent uses this to choose a box, or to choose a different
-  task while it waits.
+- `box-queue --what-if [TARGET] [--any LIST] [--tag TAG]... [--need K=V]... [--exclusive | --slots N] --est DUR [--json]`:
+  the ETA that a new request gets now, without a submit. When the pin hint triggers (section 8.4),
+  text output adds two `what-if: hint:` lines and JSON output sets `pin_hint` to a hint object
+  (else `null`).
 - `box-queue cancel <id>`: an agent can cancel its own request (same agent name). Other
   requests need the owner (section 6.3). A cancel of a waiting request removes it and writes a
   tombstone. A cancel of a running job sends SIGTERM to its `box-run` process (which stops the
@@ -734,6 +767,9 @@ only for a change that is not compatible.
   "boxes": [
     {
       "name": "worker-01", "class": "worker", "tags": ["gpu"],
+      "os": "linux", "arch": "x86_64", "mem_gb": 64, "threads": 16,
+      "slot_threads": 8, "slot_mem_gb": 32,
+      "gpus": [{"index": 0, "type": "nvidia", "mem_gb": 24}],
       "mode": "shared", "mode_until": null, "mode_note": "",
       "slots": 2, "slots_free": 1, "perf_epoch": "2026-12-13b",
       "jobs_running": 1, "light_running": 0, "copies_running": 0, "drained": null,
@@ -757,7 +793,11 @@ only for a change that is not compatible.
 }
 ```
 
-`what-if` gives one object of the `queue` form, with `"id": null`.
+`what-if` gives one object of the `queue` form with `"id": null` and `"pin_hint"` (a hint
+object with `box`, `eta`, `any`, and `local_folder`, or `null`).
+
+In each box object, `arch`, `mem_gb`, `threads`, `slot_threads`, `slot_mem_gb`, and `gpus` are
+`null` when not configured (`gpus` is `[]` for `gpus=none`).
 
 `jobs_running` and `copies_running` give the active job and copy counts; `drained` is `true`
 when a drain box is idle, `false` when busy, else `null`.
@@ -922,12 +962,13 @@ the box (`tags=bench-data`) and use `--tag bench-data`.
 | `box-run @worker ...` | any box with `class=worker` | no |
 | `box-run --any worker-01,worker-02 ...` | any box of the list | no |
 | `box-run --tag gpu ...` | any box with this tag | no (pinned in effect if one box has the tag) |
+| `box-run --need K=V[,K=V] ...` | any box that satisfies the facts | no |
 | `--prefer worker-01` | soft preference, tie-break only | no |
 
 The first argument stays the target, for compatibility: `box-run <box|@class> [options]`.
-`--any` and `--tag` replace the first argument; then the first argument is an option.
-A target can combine a class and tags: `box-run @worker --tag gpu`. All forms map to
-the `target` structure of section 2.4 (`boxes`, `class`, `tags`).
+`--any`, `--tag`, and `--need` can stand alone without a positional target.
+A target can combine `--need` with a box, a class, `--any`, or `--tag`, and `--need` can repeat.
+All forms map to the `target` structure of section 2.4 (`boxes`, `class`, `tags`, `need`).
 
 ### 8.2 Per-box differences that the scheduler uses
 
@@ -935,9 +976,17 @@ the `target` structure of section 2.4 (`boxes`, `class`, `tags`).
 - `class` and `tags`: which requests a box accepts.
 - `mode`, `mode_until`: per box. `@class` in `box-mode` is only a loop over the boxes.
 - `max_est_shared`, `max_est_exclusive`, `light_max`: per box.
-- `os`: the default copy tool and the remote shell path (the wrapper runs on Bash 3.2 and later).
+- `os`: the default copy tool, the remote shell path, and `--need os=`.
+- `arch`, `threads`, `mem_gb`, `slot_threads`, and `slot_mem_gb`: facts that the need filter uses.
+  A shared job compares with the slot share times `--slots`, up to the box total.
+  An exclusive job compares with the full box.
+  A box with no data for a named key does not match.
+- `gpus`: GPU list (`TYPE[:MEM]`, or `none`) that `--need gpu=` and `--need vram=` use.
+  Both `gpu` and `vram` match on the same GPU, and `vram` compares with the full memory of that GPU.
+  `--need gpu=` selects a box, but it does not reserve the GPU; two shared jobs can use one GPU
+  at the same time. Use `--exclusive` for sole box access to the GPU.
 
-Per-box facts that the scheduler does not use, but shows to agents: `threads`, `perf_epoch`,
+Per-box facts that the scheduler does not use, but shows to agents: `perf_epoch`,
 the BIOS profile (in `mode_note` or in a `notes=` key), and the case (as a tag). Bench
 rule: a timed comparison must use one box and one `perf_epoch`. Pin timed rows that you
 compare with earlier rows. The start line records both values.
@@ -959,6 +1008,39 @@ benchmark has its own idle phase (`--idle 300`), so it does not need it. See ope
 
 No code change is necessary. The `mode` of a new box should start as `off` until the owner
 releases it.
+
+### 8.4 The pin hint
+
+When `pin_hint=on`, `box-run` (at submit) and `box-queue --what-if` check each pinned shared
+request that cannot start now on its pinned box.
+The check looks for other boxes that match all `target.tags`.
+If `target.need` is not empty, a candidate box must pass `need_miss`.
+Otherwise, the pinned box must declare `arch`, and a candidate box must have the same `os`
+and `arch`.
+
+The check runs a second pure plan over the pinned box and those compatible boxes.
+If another box wins at least `pin_hint_min` (default `5m`) earlier, or the pinned ETA is
+unknown, the tool prints two hint lines.
+When the pinned box uses the local work folder (`preserve_cwd=true` or `transport=local`),
+the other box does not have that folder.
+In that case, the second line suggests `--any` with `--push LOCAL:REMOTE` and `--pull REMOTE:LOCAL`.
+Otherwise, the second line suggests `--any`.
+The hint never moves a request, never copies files, and never changes stored state.
+
+### 8.5 GPU reservation (later change)
+
+GPU reservation is not built. Today, `--need gpu=` and `--need vram=` only filter candidate
+boxes, and two shared jobs can use one GPU at the same time.
+
+The future design builds on the `gpus` list in `<box>.conf`:
+
+- Each GPU keeps its zero-based number from the order of the `gpus` list.
+- Each box state folder holds one lock file for each GPU (`<box>/gpuN.lock`), in the same
+  crash-safe `flock` model as `slotN.lock`.
+- The scheduler plans over both slots and GPUs, so a job with a GPU need reserves specific
+  GPU numbers for its run.
+- At job start, `box-run` exports environment variables (such as `CUDA_VISIBLE_DEVICES` or
+  `ROCR_VISIBLE_DEVICES`) for the selected GPU numbers.
 
 ## 9. Compatibility
 
@@ -1014,8 +1096,10 @@ Changes to `box-guard.sh`:
    commands need `BOX_LEAD_ADMIN=1` (section 6.3): `box-mode`, `box-queue` with
    `cancel` (any id; the tool checks the agent), `bump`, `move`, `retarget`, `set --limit-free`,
    and `box-config check`.
-4. The block message lists the boxes from the config and shows the new options (`--est`,
-   `@class`, `box-queue`).
+4. The block message lists each box with its class, tags, and facts (`os`, `arch`, `mem`,
+   `slot`, `gpus`). It shows `--est`, `@class`, `--any`, `--need`, `box-queue`, and a
+   `--push` / `--pull` example with a compatible class. It also states the valid reasons to
+   name one box: a timed comparison, special hardware or tags, or a very short job.
 5. Tests: extend the scratchpad test file of the Bench note into a test script next to the
    tools (task T24).
 

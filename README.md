@@ -22,7 +22,7 @@ The repository ships a native Rust multicall binary (`boxq`) for Linux (`x86_64`
 - **Daemonless design**: Each `box-run` waiter holds `queue.lock` briefly to clean state, calculate the schedule, and start its job.
 - **Conservative backfill**: Requests sort by `(-priority, sub, frozen, round, seq)`. A later request starts early only if it finishes, at its hard limit, before each earlier reservation.
 - **Freeze and sticky box**: When a request ETA enters `freeze_window` (default `15m`), the request freezes on its reserved box. New requests cannot pass it.
-- **Flexible targets**: Target one box (`worker-01`), a class (`@worker`), a list (`--any a,b`), or tags (`--tag gpu`).
+- **Flexible targets**: Target one box (`worker-01`), a class (`@worker`), a list (`--any a,b`), tags (`--tag gpu`), or box facts (`--need os=,arch=,mem=,threads=,gpu=,vram=`).
 - **Crash recovery**: Dead waiters, zombies, reused PIDs, and lost slot locks clear automatically. Corrupt `queue.json` falls back to `queue.json.bak` or rebuilds active jobs from `slotN.info` files.
 
 ### Job Kinds
@@ -36,11 +36,37 @@ The repository ships a native Rust multicall binary (`boxq`) for Linux (`x86_64`
 
 For class targets (`@worker`), `box-run` supports `--push LOCAL:REMOTE` before the command and `--pull REMOTE:LOCAL` after the command.
 
+### Box Facts and Needs
+
+Each `<box>.conf` can declare box facts: `arch` (`x86_64` or `arm64`), `mem_gb`, `slot_threads`, `slot_mem_gb`, and `gpus`.
+These facts show in `box-status`, `box-status --json`, `box-queue --json`, `box-config show`, and the hook block message.
+
+`--need KEY=VALUE[,KEY=VALUE]` selects boxes by `os`, `arch`, `mem`, `threads`, `gpu`, and `vram`.
+For a shared job, memory and threads compare with one slot share times `--slots`, up to the box total.
+For an exclusive job, they compare with the full box.
+A box with no data for a named key is not a candidate.
+`--need` only filters candidate boxes, and it sets no memory limit on the box.
+
+The `gpus` key lists `TYPE[:MEM]` items with types `amd`, `nvidia`, `intel`, or `apple`.
+An absent `gpus` key means the GPU state is not known, and `gpus=none` means the box has no GPU.
+The list order gives the GPU number from `0`.
+With `--need`, `gpu=TYPE` or `gpu=any` and `vram=SIZE` match on the same GPU.
+`vram` compares with the full memory of that one GPU, not a slot share and not the sum of all GPUs.
+
+`--need gpu=` selects a box, but it does not reserve the GPU.
+Two shared jobs can use one GPU at the same time.
+A job that must have the GPU with no other queue job on the box uses `--exclusive`.
+
 ### Time Limits and History
 
 - **Hard limit**: Each queued job stops at `est + max(est * grace_factor, grace_min)` (default `est + max(25%, 10m)`).
 - **Embedded remote wrapper**: `boxq` embeds `src/remote_wrap.sh` (Bash 3.2+ on macOS and Bash 5 on Linux). The wrapper starts each command in a new process group. It sends `SIGTERM` and then `SIGKILL` at the hard limit or on stdin EOF.
-- **Run-time history**: Finished jobs append records to `history.jsonl`. `box-queue --history` shows `real/est` ratios, and `box-run` prints a hint when recent jobs for a label exceed `1.2x` their estimate.
+- **Run-time history**: Finished jobs append records to `history.jsonl`, with `target`, `pinned`, `submitted`, and `wait_s`. `box-queue --history` shows `real/est` ratios and a summary line with the pinned share and the median wait time.
+
+### Hints
+
+- **Pin hint**: When `pin_hint=on` (default), `box-run` and `box-queue --what-if` check a pinned shared request against other compatible boxes. They print a hint when another box can start the job at least `pin_hint_min` (default `5m`) earlier. The hint prints that box, its facts, and a `--any` list. It never moves a job or copies files, because the queue has no folder sync. When the pinned box uses the local work folder (`preserve_cwd=true` or `transport=local`), the other box does not have that folder. In that case, the hint tells the agent to add `--push LOCAL:REMOTE` and `--pull REMOTE:LOCAL` with `--any`.
+- **Estimate hints**: At submit, `box-run` prints a hint when recent jobs for the same `--label` have a median `real/est` ratio above `1.2x`. Two low-estimate hints use `est_hint_low` (default `0.5`; `0` turns them off). At submit, `box-run` prints a hint when `--est` is above `10m` and recent successful jobs for that label fall below `est_hint_low`. At job end, `box-run` prints a line when a successful job (`rc == 0`) finishes below `est_hint_low` of an estimate above `10m`.
 
 ### Owner Modes and Maintenance
 
@@ -111,8 +137,8 @@ All commands dispatch from the single `boxq` binary via symlinks or `boxq <comma
 
 Configuration files live in `~/.config/box-locks/` (override with `BOX_CONF_DIR`):
 
-- `queue.conf`: Global defaults (`grace_factor`, `grace_min`, `freeze_window`, `overrun_step`, `require_est`, `local_guard`, `local_box`, `owner_commands`, `local_guard_exempt`, `local_guard_eval_exempt`, quotas, timeouts, and `light_rate`). See `config/queue.conf`.
-- `<box>.conf`: Per-box options (`ssh`, `hosts`, `class`, `tags`, `slots`, `mode`, `os`, `perf_epoch`, `transport`, `copy_tool`, per-box quota overrides, and optional cgroup/CPU limits). See `config/examples/`.
+- `queue.conf`: Global defaults (`grace_factor`, `grace_min`, `freeze_window`, `overrun_step`, `require_est`, `local_guard`, `local_box`, `owner_commands`, `local_guard_exempt`, `local_guard_eval_exempt`, `pin_hint`, `pin_hint_min`, `est_hint_low`, quotas, timeouts, and `light_rate`). See `config/queue.conf`.
+- `<box>.conf`: Per-box options (`ssh`, `hosts`, `class`, `tags`, `slots`, `mode`, `os`, `arch`, `mem_gb`, `slot_threads`, `slot_mem_gb`, `gpus`, `perf_epoch`, `transport`, `copy_tool`, per-box quota overrides, and optional cgroup/CPU limits). See `config/examples/`.
 
 Runtime state lives in `~/.local/state/box-locks/` (override with `BOX_STATE_DIR`):
 
