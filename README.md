@@ -34,7 +34,7 @@ The repository ships a native Rust multicall binary (`boxq`) for Linux (`x86_64`
 | Light | `box-run BOX --light -- <cmd>` | 0 | No | Short checks under 60 s (`git`, `ls`, `ps`, `rg`) |
 | Copy | `box-cp BOX -- rsync\|scp <args>` | 0 | No | File transfers with a 30 m default limit |
 
-For class targets (`@worker`), `box-run` supports `--push LOCAL:REMOTE` before the command and `--pull REMOTE:LOCAL` after the command.
+Each target type (a box, `@worker`, `--any`, `--tag`, or `--need`) supports `--push LOCAL:REMOTE` before the command and `--pull REMOTE:LOCAL` after the command.
 
 ### Box Facts and Needs
 

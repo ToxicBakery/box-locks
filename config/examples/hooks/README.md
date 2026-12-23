@@ -29,9 +29,12 @@ CAUTION: Tell the agents that work at this time before you start. When a hook an
    Keep the other entries of `hooks.PreToolUse`. Do not replace the full file.
 3. Merge `agy-hooks.json` into `~/.gemini/config/hooks.json`.
    Keep the other top-level entries of that file.
-4. Run `BOX_LEAD_ADMIN=1 box-config check`. It makes sure that the `agy` hook is enabled.
-5. Add the text of `agent-rules.md` to `~/.claude/CLAUDE.md` and to `~/.gemini/AGENTS.md`.
+4. Add the box facts (`arch`, `mem_gb`, `threads`, and `gpus`) to each `<box>.conf`.
+   `--need` does not select a box that has no data for a named key.
+5. Run `BOX_LEAD_ADMIN=1 box-config check`. It makes sure that the `agy` hook is enabled.
+6. Add the text of `agent-rules.md` to `~/.claude/CLAUDE.md` and to `~/.gemini/AGENTS.md`.
    Change the box names and the class names to your names.
+   Change the `mem` value of the `--need` examples to a value below the slot share of your boxes.
 
 Claude Code reads a changed `settings.json` after some seconds. A restart is not necessary.
 
@@ -54,6 +57,7 @@ Claude Code reads a changed `settings.json` after some seconds. A restart is not
 |---|---|
 | Short command (60 s limit) | `box-run <local_box> --light -- '<cmd>'` |
 | Build, test, or other long job | `box-run <box\|@class> --est DUR --wait DUR -- '<cmd>'` |
+| Job that needs box facts | `box-run --need arch=x86_64,mem=12g --est DUR --wait DUR -- '<cmd>'` |
 | Job on a remote box with local files | `box-run @class --push LOCAL:REMOTE --pull REMOTE:LOCAL --est DUR --wait DUR -- '<cmd>'` |
 | File copy | `box-cp <box> -- rsync\|scp <args>` |
 | Queue state | `box-status`, `box-queue` |

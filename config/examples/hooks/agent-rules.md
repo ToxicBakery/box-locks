@@ -13,13 +13,15 @@ Run all shell commands through the box lock tools.
 
 Do not pin a job to `workstation` only because its files are there. Copy the files that the job needs.
 
-- Use a class (`box-run @worker`) or a list (`box-run --any workstation,worker-01`) when the command works on each box.
-- Use `--need` (for example `box-run --need arch=x86_64,mem=20g`) when the job needs box facts and not a specific box.
+- Use `--need` first (for example `box-run --need arch=x86_64,mem=12g`). Name only the facts that the job needs.
+- Use a class (`box-run @worker`) or a list (`box-run --any workstation,worker-01`) when box facts do not describe the need.
 - Check the box facts (`os`, `arch`, `mem`, `slot`, and `gpus`) with `box-status`. A need for memory or threads compares with one slot share, or with the full box for `--exclusive`.
+- Do not name more memory than the job needs, because a large value removes boxes from the selection.
+- `--need mem=` only selects a box. It sets no memory limit for the job.
 - Use `gpu=TYPE` (`amd`, `nvidia`, `intel`, `apple`), `gpu=any`, or `vram=SIZE` with `--need`. Both `gpu` and `vram` match on the same GPU. `vram` compares with the full memory of that GPU.
 - `--need gpu=` selects a box, but it does not reserve the GPU. Two shared jobs can use one GPU at the same time. Use `--exclusive` when the job must have the GPU with no other queue job on the box.
 - Make sure that the box has the correct architecture, sufficient memory, and the necessary tools.
-- Before you pin a job, compare the start times: `box-queue --what-if workstation --est DUR` and `box-queue --what-if @worker --est DUR`.
+- Before you pin a job, compare the start times: `box-queue --what-if workstation --est DUR` and `box-queue --what-if --need arch=x86_64,mem=12g --est DUR`.
 - `box-run` prints a hint when a pinned request can start earlier on a different box.
 
 Pin a job to one box only for one of these reasons:
@@ -31,7 +33,7 @@ Pin a job to one box only for one of these reasons:
 Copy the files with `--push` and `--pull`. The copy time counts in `--est`. Example:
 
 ```
-box-run @worker --push ./:myjob-a1/ --pull myjob-a1/out/:./out/ --est 20m --wait 2h --label myjob -- 'cd ~/myjob-a1 && ./run.sh'
+box-run --need arch=x86_64,mem=12g --push ./:myjob-a1/ --pull myjob-a1/out/:./out/ --est 20m --wait 2h --label myjob -- 'cd ~/myjob-a1 && ./run.sh'
 ```
 
 - In the command, use only paths that exist on the remote box. Your local absolute paths do not exist there.
@@ -40,5 +42,5 @@ box-run @worker --push ./:myjob-a1/ --pull myjob-a1/out/:./out/ --est 20m --wait
 - Push to a folder directly in the remote home folder. `rsync` does not make a missing parent folder, and the job then stops with `push failed`.
 - Use a different folder name for each job, so that two jobs do not change the same files.
 - For repeated builds of one worktree, use the same remote folder again to keep the build cache. Do not run two jobs in it at the same time.
-- Use `box-cp` only for a box that you name. A class target gets its box at the start of the job.
+- Use `box-cp` only for a box that you name. A class target or a `--need` target gets its box at the start of the job.
 - Remove the remote folders of your work before you report.

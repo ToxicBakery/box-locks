@@ -1375,8 +1375,8 @@ pub fn format_block_message(
         "                                                  run an exclusive job (uses all slots of the box)".to_string(),
         "  box-run --any BOX1,BOX2 --est DUR [--wait DUR] -- '<cmd>'".to_string(),
         "                                                  run on the box of the list that can start first".to_string(),
-        "  box-run --need arch=x86_64,mem=20g --est DUR [--wait DUR] -- '<cmd>'".to_string(),
-        "                                                  run on a box that satisfies the need (os, arch, mem, threads)".to_string(),
+        "  box-run --need arch=x86_64,mem=12g --est DUR [--wait DUR] -- '<cmd>'".to_string(),
+        "                                                  run on a box that satisfies the need (os, arch, mem, threads, gpu, vram)".to_string(),
         "  box-run <box> --light -- '<cmd>'                run a short check (60 s limit)".to_string(),
         "  box-cp <box> -- rsync|scp <args>                copy files to or from a box".to_string(),
     ]);
@@ -1404,7 +1404,7 @@ pub fn format_block_message(
         "  --push LOCAL:REMOTE runs before the command; --pull REMOTE:LOCAL runs after it (rsync -a; 'dir/' copies the contents of dir).".to_string(),
         "  REMOTE starts at the home folder of the box, and its parent folder must exist. Use only paths that exist on the box.".to_string(),
         "Name one box only for a timed comparison, for special hardware or tags, or for a very short job.".to_string(),
-        "If not, use @class, --any, or --need.".to_string(),
+        "If not, use --need, @class, or --any.".to_string(),
         "The owner sets the mode with box-mode (off, hold, drain, shared, exclusive-only).".to_string(),
         "If box-run refuses a job, do not use a different way to connect to the box.".to_string(),
     ]);
@@ -1625,7 +1625,7 @@ mod tests {
             "Boxes:\n  macos-01: class=macos os=darwin\n  worker-01: class=worker tags=gpu os=linux arch=x86_64 mem=64G slot=8t/32G\n"
         ));
         assert!(msg.contains("  box-run --any BOX1,BOX2 --est DUR [--wait DUR] -- '<cmd>'"));
-        assert!(msg.contains("  box-run --need arch=x86_64,mem=20g --est DUR [--wait DUR] -- '<cmd>'"));
+        assert!(msg.contains("  box-run --need arch=x86_64,mem=12g --est DUR [--wait DUR] -- '<cmd>'"));
         assert!(!msg.contains("Name one box only when the job needs that box."));
 
         let descs = [
@@ -1636,7 +1636,7 @@ mod tests {
             "run a shared job; waits in the queue with --wait DUR",
             "run an exclusive job (uses all slots of the box)",
             "run on the box of the list that can start first",
-            "run on a box that satisfies the need (os, arch, mem, threads)",
+            "run on a box that satisfies the need (os, arch, mem, threads, gpu, vram)",
             "run a short check (60 s limit)",
             "copy files to or from a box",
         ];
@@ -1705,7 +1705,7 @@ mod tests {
         assert!(msg_ws.contains(
             "Name one box only for a timed comparison, for special hardware or tags, or for a very short job."
         ));
-        assert!(msg_ws.contains("If not, use @class, --any, or --need."));
+        assert!(msg_ws.contains("If not, use --need, @class, or --any."));
         assert!(!msg_ws.contains("Name one box only when the job needs that box."));
 
         let last_box_idx = lines_ws
@@ -1722,7 +1722,7 @@ mod tests {
             "  --push LOCAL:REMOTE runs before the command; --pull REMOTE:LOCAL runs after it (rsync -a; 'dir/' copies the contents of dir).",
             "  REMOTE starts at the home folder of the box, and its parent folder must exist. Use only paths that exist on the box.",
             "Name one box only for a timed comparison, for special hardware or tags, or for a very short job.",
-            "If not, use @class, --any, or --need.",
+            "If not, use --need, @class, or --any.",
         ];
         assert_eq!(owner_idx - last_box_idx - 1, new_lines.len());
         for (offset, want) in new_lines.iter().enumerate() {
