@@ -66,7 +66,8 @@ fn hhmm_ceil(value: f64) -> String {
     hhmm(rounded)
 }
 
-fn rel_duration(eta: f64, now: f64) -> String {
+/// Return the rounded time from now to eta.
+pub fn rel_duration(eta: f64, now: f64) -> String {
     let rem_s = (eta - now).max(0.0);
     if rem_s < 60.0 {
         return format_duration(rem_s);

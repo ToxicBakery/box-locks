@@ -10,6 +10,7 @@ use crate::clock::{hhmm, real_now, Clock};
 use crate::config;
 use crate::duration::{format_duration, parse_duration};
 use crate::errors::{BoxError, BoxResult, EX_CANCELLED};
+use crate::hint;
 use crate::history::{self, History};
 use crate::identity;
 use crate::liveness;
@@ -422,15 +423,6 @@ fn parse_est_seconds(text: &str) -> BoxResult<i64> {
     Ok(parsed)
 }
 
-fn rel_duration(eta: f64, now: f64) -> String {
-    let rem_s = (eta - now).max(0.0);
-    if rem_s < 60.0 {
-        return format_duration(rem_s);
-    }
-    let rounded_s = (rem_s / 60.0).round_ties_even() * 60.0;
-    format_duration(rounded_s)
-}
-
 fn hhmm_ceil(value: f64) -> String {
     let rounded = ((value - CEIL_EPS) / 60.0).ceil() * 60.0;
     hhmm(rounded)
@@ -517,7 +509,7 @@ fn filter_snapshot(snap: &Snapshot, target_boxes: &[String]) -> Snapshot {
 fn format_what_if_text(entry: &PlanEntry, now: f64) -> String {
     if let (Some(ref bname), Some(eta)) = (&entry.box_name, entry.eta) {
         let tilde = if entry.approximate { "~" } else { "" };
-        let in_text = rel_duration(eta, now);
+        let in_text = views::rel_duration(eta, now);
         let mut eta_part = format!("ETA {tilde}{} (in {in_text})", hhmm(eta));
         if let Some(latest) = entry.eta_latest {
             eta_part = format!("{eta_part}, latest {}", hhmm_ceil(latest));
@@ -530,7 +522,7 @@ fn format_what_if_text(entry: &PlanEntry, now: f64) -> String {
 
     if let Some(eta) = entry.eta {
         let tilde = if entry.approximate { "~" } else { "" };
-        let in_text = rel_duration(eta, now);
+        let in_text = views::rel_duration(eta, now);
         let reason_part = entry
             .reason
             .as_deref()
@@ -843,9 +835,10 @@ fn main_queue_inner(argv: &[String], env: &HashMap<String, String>) -> BoxResult
         };
 
         let mut waiting_copy = state.waiting();
-        waiting_copy.push(temp_req);
+        waiting_copy.push(temp_req.clone());
         let plan = schedule::full_plan(now, &boxes, &running, &waiting_copy, &qconf);
         let entry = plan.entries["what-if"].clone();
+        let phint = hint::pin_hint(now, &boxes, &running, &waiting_copy, &temp_req, &qconf);
         let snap = Snapshot {
             now,
             boxes,
@@ -859,14 +852,23 @@ fn main_queue_inner(argv: &[String], env: &HashMap<String, String>) -> BoxResult
             copies: BTreeMap::new(),
         };
         if args.as_json {
-            let data =
+            let mut data =
                 views::entry_json(&snap, None, &entry, &target, kind, req_slots, est_s, hard_s);
+            if let Value::Object(ref mut obj) = data {
+                let hint_val = phint.as_ref().map_or(Value::Null, hint::PinHint::to_json);
+                obj.insert("pin_hint".to_string(), hint_val);
+            }
             println!(
                 "{}",
                 serde_json::to_string_pretty(&data).unwrap_or_else(|_| "{}".to_string())
             );
         } else {
             println!("{}", format_what_if_text(&entry, now));
+            if let Some(ref h) = phint {
+                for line in hint::pin_hint_lines(h, "this job", &snap.boxes, now) {
+                    println!("what-if: hint: {line}");
+                }
+            }
         }
         return Ok(0);
     }

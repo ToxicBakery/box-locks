@@ -8,6 +8,7 @@ pub mod copy;
 pub mod duration;
 pub mod errors;
 pub mod guard;
+pub mod hint;
 pub mod history;
 pub mod hostpulse;
 pub mod identity;

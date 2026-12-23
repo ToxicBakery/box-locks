@@ -552,6 +552,8 @@ pub struct QueueConfig {
     pub copy_max: usize,
     pub tombstone_keep: i64,
     pub hostpulse_data_dir: String,
+    pub pin_hint: bool,
+    pub pin_hint_min: i64,
     pub extra: BTreeMap<String, String>,
 }
 
@@ -583,6 +585,8 @@ impl Default for QueueConfig {
             copy_max: 2,
             tombstone_keep: 3600,
             hostpulse_data_dir: String::new(),
+            pin_hint: true,
+            pin_hint_min: 300,
             extra: BTreeMap::new(),
         }
     }
@@ -1019,7 +1023,7 @@ pub fn load_queue_config(conf_dir: &Path) -> QueueConfig {
     }
 
     type DurTarget = (&'static str, i64, fn(&mut QueueConfig, i64));
-    let dur_targets: [DurTarget; 10] = [
+    let dur_targets: [DurTarget; 11] = [
         ("grace_min", 0, |c, x| c.grace_min = x),
         ("freeze_window", 0, |c, x| c.freeze_window = x),
         ("overrun_min", 1, |c, x| c.overrun_min = x),
@@ -1030,6 +1034,7 @@ pub fn load_queue_config(conf_dir: &Path) -> QueueConfig {
         ("light_timeout", 1, |c, x| c.light_timeout = x),
         ("copy_timeout", 1, |c, x| c.copy_timeout = x),
         ("tombstone_keep", 0, |c, x| c.tombstone_keep = x),
+        ("pin_hint_min", 0, |c, x| c.pin_hint_min = x),
     ];
     for (key, min_val, setter) in dur_targets {
         if let Some(v) = kv.get(key) {
@@ -1119,6 +1124,14 @@ pub fn load_queue_config(conf_dir: &Path) -> QueueConfig {
         }
     }
 
+    if let Some(v) = kv.get("pin_hint") {
+        match v.as_str() {
+            "on" => cfg.pin_hint = true,
+            "off" => cfg.pin_hint = false,
+            _ => warn_queue(&format!("unknown pin_hint value '{v}'")),
+        }
+    }
+
     const KNOWN_QKEYS: &[&str] = &[
         "grace_factor",
         "grace_min",
@@ -1144,6 +1157,8 @@ pub fn load_queue_config(conf_dir: &Path) -> QueueConfig {
         "copy_max",
         "tombstone_keep",
         "hostpulse_data_dir",
+        "pin_hint",
+        "pin_hint_min",
     ];
     for (k, v) in kv {
         if !KNOWN_QKEYS.contains(&k.as_str()) {
@@ -3018,5 +3033,32 @@ mod tests {
         boxes.get_mut("worker-01").unwrap().mode = "drain".to_string();
         boxes.get_mut("worker-02").unwrap().mode = "drain".to_string();
         assert_eq!(drain_refusal(&t_arm, "shared", 1, &boxes), None);
+    }
+
+    #[test]
+    fn test_load_queue_config_pin_hint() {
+        let dir = temp_dir("pin-hint-qconf");
+
+        // Absent queue.conf gives the defaults.
+        let def_cfg = load_queue_config(&dir);
+        assert!(def_cfg.pin_hint);
+        assert_eq!(def_cfg.pin_hint_min, 300);
+        assert!(def_cfg.extra.is_empty());
+
+        // Valid pin_hint=off and pin_hint_min=10m values.
+        fs::write(dir.join("queue.conf"), "pin_hint=off\npin_hint_min=10m\n").unwrap();
+        let off_cfg = load_queue_config(&dir);
+        assert!(!off_cfg.pin_hint);
+        assert_eq!(off_cfg.pin_hint_min, 600);
+        assert!(off_cfg.extra.is_empty());
+
+        // Bad pin_hint value keeps the default true.
+        fs::write(dir.join("queue.conf"), "pin_hint=maybe\n").unwrap();
+        let bad_cfg = load_queue_config(&dir);
+        assert!(bad_cfg.pin_hint);
+        assert_eq!(bad_cfg.pin_hint_min, 300);
+        assert!(bad_cfg.extra.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

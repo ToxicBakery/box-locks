@@ -1,18 +1,20 @@
 //! CLI parser and entry point for box-run.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
+use crate::cleanup;
 use crate::cli::{split_opt, wants_help};
 use crate::clock::Clock;
-use crate::config;
+use crate::config::{self, BoxConfig, QueueConfig};
 use crate::duration::format_duration;
 use crate::errors::{BoxError, BoxResult, EX_CANCELLED, EX_USAGE};
+use crate::hint;
 use crate::history::History;
 use crate::identity;
 use crate::light;
 use crate::liveness;
-use crate::model::RunArgs;
+use crate::model::{Request, RunArgs};
 use crate::platform::SignalGuard;
 use crate::project;
 use crate::runner::{self, Waiter};
@@ -298,6 +300,32 @@ pub fn estimate_hint(label: &str, est_s: i64, state_dir: &Path) -> Option<String
     ))
 }
 
+fn submit_pin_hint(
+    store: &QueueStore,
+    boxes: &BTreeMap<String, BoxConfig>,
+    qconf: &QueueConfig,
+    req: &Request,
+    clock: &Clock,
+    state_dir: &Path,
+) -> Vec<String> {
+    if !qconf.pin_hint || req.kind != "shared" || !req.target.pinned() {
+        return Vec::new();
+    }
+    let (now, waiting, running) = {
+        let Ok(mut locked) = store.lock_shared() else {
+            return Vec::new();
+        };
+        let now = clock.now();
+        let state = locked.load();
+        let running = cleanup::collect_running(&state, boxes, state_dir, now, qconf);
+        (now, state.waiting(), running)
+    };
+    let Some(h) = hint::pin_hint(now, boxes, &running, &waiting, req, qconf) else {
+        return Vec::new();
+    };
+    hint::pin_hint_lines(&h, &req.id, boxes, now)
+}
+
 /// Run the box-run command and return its exit code.
 pub fn main_run(argv: &[String], env: &HashMap<String, String>) -> i32 {
     if wants_help(argv, VALUE_OPTIONS) {
@@ -378,6 +406,10 @@ fn run_inner(argv: &[String], env: &HashMap<String, String>) -> BoxResult<i32> {
         &cwd,
         &sdir,
     )?;
+
+    for line in submit_pin_hint(&store, &boxes, &qconf, &req, &clock, &sdir) {
+        eprintln!("box: hint: {line}");
+    }
 
     let mut waiter = Waiter::new(&store, &cdir, &sdir, req, &clock, pass_s);
     let started = match waiter.wait(&sigs) {

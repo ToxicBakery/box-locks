@@ -1382,3 +1382,282 @@ fn test_history_records_target_pinned_and_wait_time() {
         "stdout:\n{hist_text}"
     );
 }
+
+struct BusyWorkerGuard {
+    stop_file: PathBuf,
+    children: Vec<std::process::Child>,
+}
+
+impl BusyWorkerGuard {
+    fn start(bin: &Path, conf: &Path, state: &Path, tmp_dir: &Path) -> Self {
+        let cdir = conf.to_string_lossy().to_string();
+        let sdir = state.to_string_lossy().to_string();
+        let stop_file = tmp_dir.join("stop");
+        let mut children = Vec::new();
+        let mut ready_files = Vec::new();
+
+        for idx in 1..=2 {
+            let ready_file = tmp_dir.join(format!("ready-{idx}"));
+            let cmd_str = format!(
+                "touch {}; while [ ! -f {} ]; do sleep 0.05; done",
+                ready_file.display(),
+                stop_file.display()
+            );
+            let agent = format!("agent-bg{idx}");
+            let child = Command::new(bin)
+                .args(["box-run", "worker-01", "--est", "30m", "-q", "--", &cmd_str])
+                .env_remove("BOX_AGENT")
+                .env_remove("BOX_PROJECT")
+                .env_remove("BOX_CONF_DIR")
+                .env_remove("BOX_STATE_DIR")
+                .env_remove("BOX_HOME")
+                .env_remove("BOX_CLOCK_SCALE")
+                .env_remove("BOX_CLOCK_EPOCH")
+                .env_remove("BOX_PASS_S")
+                .env_remove("BOX_LEAD_ADMIN")
+                .env_remove("CLAUDE_CODE_SESSION_ID")
+                .env_remove("AGY_CONVERSATION_ID")
+                .env("BOX_CONF_DIR", &cdir)
+                .env("BOX_STATE_DIR", &sdir)
+                .env("BOX_AGENT", &agent)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn background job");
+            children.push(child);
+            ready_files.push(ready_file);
+        }
+
+        let guard = Self {
+            stop_file,
+            children,
+        };
+        for ready_file in &ready_files {
+            for _ in 0..200 {
+                if ready_file.exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            assert!(
+                ready_file.exists(),
+                "background job did not start: {}",
+                ready_file.display()
+            );
+        }
+        guard
+    }
+
+    fn stop(mut self) {
+        let _ = fs::write(&self.stop_file, b"done");
+        for mut child in self.children.drain(..) {
+            let status = child.wait().expect("wait background job");
+            assert_eq!(status.code(), Some(0));
+        }
+    }
+}
+
+impl Drop for BusyWorkerGuard {
+    fn drop(&mut self) {
+        if !self.children.is_empty() {
+            let _ = fs::write(&self.stop_file, b"done");
+            for child in &mut self.children {
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
+fn write_pin_hint_boxes(conf: &Path) {
+    let body = "transport=local\nos=linux\narch=x86_64\nslots=2\nmode=shared\n";
+    fs::write(conf.join("worker-01.conf"), body).unwrap();
+    fs::write(conf.join("worker-02.conf"), body).unwrap();
+}
+
+#[test]
+fn test_pin_hint_what_if_text_and_json() {
+    let tmp = TestDir::new("pin-hint-wi");
+    let conf = tmp.path.join("conf");
+    let state = tmp.path.join("state");
+    fs::create_dir_all(&conf).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    write_pin_hint_boxes(&conf);
+
+    let bin = bin_path();
+    let cdir = conf.to_string_lossy().to_string();
+    let sdir = state.to_string_lossy().to_string();
+    let envs = [
+        ("BOX_CONF_DIR", cdir.as_str()),
+        ("BOX_STATE_DIR", sdir.as_str()),
+        ("BOX_AGENT", "agent-a"),
+    ];
+
+    let busy = BusyWorkerGuard::start(&bin, &conf, &state, &tmp.path);
+
+    let text_out = run_bin(
+        &bin,
+        &["box-queue", "--what-if", "worker-01", "--est", "30m"],
+        &envs,
+        None,
+    );
+    assert_eq!(
+        text_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&text_out.stdout);
+    let hint_lines: Vec<&str> = stdout
+        .lines()
+        .filter(|l| l.starts_with("what-if: hint:"))
+        .collect();
+    assert_eq!(hint_lines.len(), 2, "stdout:\n{stdout}");
+    assert!(
+        hint_lines[1].contains("--any worker-01,worker-02"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        hint_lines[1].contains("--push LOCAL:REMOTE"),
+        "stdout:\n{stdout}"
+    );
+
+    let json_out = run_bin(
+        &bin,
+        &[
+            "box-queue",
+            "--what-if",
+            "worker-01",
+            "--est",
+            "30m",
+            "--json",
+        ],
+        &envs,
+        None,
+    );
+    assert_eq!(
+        json_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let wi_json: Value = serde_json::from_slice(&json_out.stdout).expect("parse what-if json");
+    assert_eq!(wi_json["pin_hint"]["box"], "worker-02");
+    assert_eq!(wi_json["pin_hint"]["local_folder"], Value::Bool(true));
+
+    busy.stop();
+}
+
+#[test]
+fn test_pin_hint_box_run_stderr() {
+    let tmp = TestDir::new("pin-hint-run");
+    let conf = tmp.path.join("conf");
+    let state = tmp.path.join("state");
+    fs::create_dir_all(&conf).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    write_pin_hint_boxes(&conf);
+
+    let bin = bin_path();
+    let cdir = conf.to_string_lossy().to_string();
+    let sdir = state.to_string_lossy().to_string();
+    let envs = [
+        ("BOX_CONF_DIR", cdir.as_str()),
+        ("BOX_STATE_DIR", sdir.as_str()),
+        ("BOX_AGENT", "agent-a"),
+    ];
+
+    let busy = BusyWorkerGuard::start(&bin, &conf, &state, &tmp.path);
+
+    let run_out = run_bin(
+        &bin,
+        &["box-run", "worker-01", "--est", "30m", "--", "true"],
+        &envs,
+        None,
+    );
+    assert_eq!(
+        run_out.status.code(),
+        Some(75),
+        "stderr={}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&run_out.stderr);
+    let hint_lines: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.starts_with("box: hint:"))
+        .collect();
+    assert_eq!(hint_lines.len(), 2, "stderr:\n{stderr}");
+    assert!(
+        hint_lines[1].contains("--any worker-01,worker-02"),
+        "stderr:\n{stderr}"
+    );
+    assert!(
+        hint_lines[1].contains("--push LOCAL:REMOTE"),
+        "stderr:\n{stderr}"
+    );
+
+    busy.stop();
+}
+
+#[test]
+fn test_pin_hint_disabled_in_queue_conf() {
+    let tmp = TestDir::new("pin-hint-off");
+    let conf = tmp.path.join("conf");
+    let state = tmp.path.join("state");
+    fs::create_dir_all(&conf).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    write_pin_hint_boxes(&conf);
+    fs::write(conf.join("queue.conf"), "pin_hint=off\n").unwrap();
+
+    let bin = bin_path();
+    let cdir = conf.to_string_lossy().to_string();
+    let sdir = state.to_string_lossy().to_string();
+    let envs = [
+        ("BOX_CONF_DIR", cdir.as_str()),
+        ("BOX_STATE_DIR", sdir.as_str()),
+        ("BOX_AGENT", "agent-a"),
+    ];
+
+    let busy = BusyWorkerGuard::start(&bin, &conf, &state, &tmp.path);
+
+    let text_out = run_bin(
+        &bin,
+        &["box-queue", "--what-if", "worker-01", "--est", "30m"],
+        &envs,
+        None,
+    );
+    assert_eq!(
+        text_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&text_out.stdout);
+    assert!(
+        !stdout.contains("what-if: hint:"),
+        "stdout:\n{stdout}"
+    );
+
+    let json_out = run_bin(
+        &bin,
+        &[
+            "box-queue",
+            "--what-if",
+            "worker-01",
+            "--est",
+            "30m",
+            "--json",
+        ],
+        &envs,
+        None,
+    );
+    assert_eq!(
+        json_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let wi_json: Value = serde_json::from_slice(&json_out.stdout).expect("parse what-if json");
+    assert_eq!(wi_json.get("pin_hint"), Some(&Value::Null));
+
+    busy.stop();
+}
