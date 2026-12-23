@@ -1301,13 +1301,34 @@ pub fn check_command(cmd: &str, cfg: &GuardConfig, enforce_local: Option<bool>) 
 }
 
 fn example_class(cfg: &GuardConfig, boxes: &BTreeMap<String, BoxConfig>) -> String {
-    for (name, box_cfg) in boxes {
-        if !cfg.local_box.is_empty() && name == &cfg.local_box {
-            continue;
+    let other_boxes: Vec<&BoxConfig> = boxes
+        .iter()
+        .filter(|(name, box_cfg)| {
+            (cfg.local_box.is_empty() || name.as_str() != cfg.local_box.as_str())
+                && !box_cfg.cls.is_empty()
+        })
+        .map(|(_, box_cfg)| box_cfg)
+        .collect();
+    let local = if cfg.local_box.is_empty() {
+        None
+    } else {
+        boxes.get(&cfg.local_box)
+    };
+    if let Some(local) = local {
+        if !local.arch.is_empty() {
+            if let Some(b) = other_boxes
+                .iter()
+                .find(|b| b.os == local.os && b.arch == local.arch)
+            {
+                return b.cls.clone();
+            }
         }
-        if !box_cfg.cls.is_empty() {
-            return box_cfg.cls.clone();
+        if let Some(b) = other_boxes.iter().find(|b| b.os == local.os) {
+            return b.cls.clone();
         }
+    }
+    if let Some(b) = other_boxes.first() {
+        return b.cls.clone();
     }
     "class".to_string()
 }
@@ -1785,5 +1806,144 @@ mod tests {
         assert!(w1_line.contains("gpus=nvidia:24g"), "line={w1_line}");
         assert!(!w2_line.contains("gpus="), "line={w2_line}");
         assert!(!ws_line.contains("gpus="), "line={ws_line}");
+    }
+
+    #[test]
+    fn test_format_block_message_example_class_platform() {
+        let res = GuardResult {
+            blocked: true,
+            reason: "a direct ssh, scp, or rsync to a compute box".to_string(),
+            hint: String::new(),
+            warnings: Vec::new(),
+        };
+        let cfg = test_cfg("off");
+
+        let make_box = |name: &str, cls: &str, os: &str, arch: &str, mode: &str| {
+            let mut b = BoxConfig::default_for(name);
+            b.cls = cls.to_string();
+            b.os = os.to_string();
+            b.arch = arch.to_string();
+            b.mode = mode.to_string();
+            b
+        };
+
+        // Case 1a: match os and arch over an earlier darwin box.
+        let mut boxes_1a = BTreeMap::new();
+        boxes_1a.insert(
+            "workstation".to_string(),
+            make_box("workstation", "workstation", "linux", "x86_64", "shared"),
+        );
+        boxes_1a.insert(
+            "macos-01".to_string(),
+            make_box("macos-01", "macos", "darwin", "arm64", "shared"),
+        );
+        boxes_1a.insert(
+            "worker-01".to_string(),
+            make_box("worker-01", "worker", "linux", "x86_64", "shared"),
+        );
+        let msg_1a = format_block_message(&cfg, &res, &boxes_1a);
+        assert!(msg_1a.contains("box-run @worker --push"));
+
+        // Case 1b: match os and arch when an earlier linux box has a different arch.
+        let mut boxes_1b = BTreeMap::new();
+        boxes_1b.insert(
+            "workstation".to_string(),
+            make_box("workstation", "workstation", "linux", "arm64", "shared"),
+        );
+        boxes_1b.insert(
+            "macos-01".to_string(),
+            make_box("macos-01", "macos", "darwin", "arm64", "shared"),
+        );
+        boxes_1b.insert(
+            "worker-01".to_string(),
+            make_box("worker-01", "worker-x86", "linux", "x86_64", "shared"),
+        );
+        boxes_1b.insert(
+            "worker-02".to_string(),
+            make_box("worker-02", "worker-arm", "linux", "arm64", "shared"),
+        );
+        let msg_1b = format_block_message(&cfg, &res, &boxes_1b);
+        assert!(msg_1b.contains("box-run @worker-arm --push"));
+
+        // Case 2: select a box with the same os when the remote box has no arch.
+        let mut boxes_2 = BTreeMap::new();
+        boxes_2.insert(
+            "workstation".to_string(),
+            make_box("workstation", "workstation", "linux", "x86_64", "shared"),
+        );
+        boxes_2.insert(
+            "macos-01".to_string(),
+            make_box("macos-01", "macos", "darwin", "arm64", "shared"),
+        );
+        boxes_2.insert(
+            "worker-01".to_string(),
+            make_box("worker-01", "worker", "linux", "", "shared"),
+        );
+        let msg_2 = format_block_message(&cfg, &res, &boxes_2);
+        assert!(msg_2.contains("box-run @worker --push"));
+
+        // Case 3: match os when the local box has no arch.
+        let mut boxes_3 = BTreeMap::new();
+        boxes_3.insert(
+            "workstation".to_string(),
+            make_box("workstation", "workstation", "linux", "", "shared"),
+        );
+        boxes_3.insert(
+            "macos-01".to_string(),
+            make_box("macos-01", "macos", "darwin", "", "shared"),
+        );
+        boxes_3.insert(
+            "worker-01".to_string(),
+            make_box("worker-01", "worker", "linux", "", "shared"),
+        );
+        let msg_3 = format_block_message(&cfg, &res, &boxes_3);
+        assert!(msg_3.contains("box-run @worker --push"));
+
+        // Case 4: select the first other box when no box has the same os.
+        let mut boxes_4 = BTreeMap::new();
+        boxes_4.insert(
+            "workstation".to_string(),
+            make_box("workstation", "workstation", "linux", "x86_64", "shared"),
+        );
+        boxes_4.insert(
+            "macos-01".to_string(),
+            make_box("macos-01", "macos", "darwin", "arm64", "shared"),
+        );
+        let msg_4 = format_block_message(&cfg, &res, &boxes_4);
+        assert!(msg_4.contains("box-run @macos --push"));
+
+        // Case 5: select the first box in name order when local_box is empty.
+        let mut cfg_empty = test_cfg("off");
+        cfg_empty.local_box.clear();
+        let msg_5 = format_block_message(&cfg_empty, &res, &boxes_1a);
+        assert!(msg_5.contains("box-run @macos --push"));
+
+        // Case 6: use the default class when no other box exists.
+        let mut boxes_6 = BTreeMap::new();
+        boxes_6.insert(
+            "workstation".to_string(),
+            make_box("workstation", "workstation", "linux", "x86_64", "shared"),
+        );
+        let msg_6 = format_block_message(&cfg, &res, &boxes_6);
+        assert!(msg_6.contains("box-run @class --push"));
+
+        // Case 7: select a box with the same os and arch when its mode is off or drain.
+        for mode in ["off", "drain"] {
+            let mut boxes_mode = BTreeMap::new();
+            boxes_mode.insert(
+                "workstation".to_string(),
+                make_box("workstation", "workstation", "linux", "x86_64", "shared"),
+            );
+            boxes_mode.insert(
+                "macos-01".to_string(),
+                make_box("macos-01", "macos", "darwin", "arm64", "shared"),
+            );
+            boxes_mode.insert(
+                "worker-01".to_string(),
+                make_box("worker-01", "worker", "linux", "x86_64", mode),
+            );
+            let msg_mode = format_block_message(&cfg, &res, &boxes_mode);
+            assert!(msg_mode.contains("box-run @worker --push"), "mode={mode}");
+        }
     }
 }
