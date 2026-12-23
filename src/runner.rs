@@ -1381,7 +1381,7 @@ pub fn finish(
     rc: i32,
     reason: &str,
     clock: &Clock,
-) {
+) -> Option<i64> {
     let req = &started.request;
     let bdir = box_dir(state_dir, &started.box_cfg.name);
 
@@ -1411,8 +1411,10 @@ pub fn finish(
 
         let _ = locked.save(&state);
         started.locks.clear();
+        Some(real_s)
     } else {
         started.locks.clear();
+        None
     }
 }
 

@@ -554,6 +554,7 @@ pub struct QueueConfig {
     pub hostpulse_data_dir: String,
     pub pin_hint: bool,
     pub pin_hint_min: i64,
+    pub est_hint_low: f64,
     pub extra: BTreeMap<String, String>,
 }
 
@@ -587,6 +588,7 @@ impl Default for QueueConfig {
             hostpulse_data_dir: String::new(),
             pin_hint: true,
             pin_hint_min: 300,
+            est_hint_low: 0.5,
             extra: BTreeMap::new(),
         }
     }
@@ -1132,6 +1134,13 @@ pub fn load_queue_config(conf_dir: &Path) -> QueueConfig {
         }
     }
 
+    if let Some(v) = kv.get("est_hint_low") {
+        match parse_float(v, 0.0, false) {
+            Ok(f) if f < 1.0 => cfg.est_hint_low = f,
+            _ => warn_queue(&format!("bad est_hint_low value '{v}'")),
+        }
+    }
+
     const KNOWN_QKEYS: &[&str] = &[
         "grace_factor",
         "grace_min",
@@ -1159,6 +1168,7 @@ pub fn load_queue_config(conf_dir: &Path) -> QueueConfig {
         "hostpulse_data_dir",
         "pin_hint",
         "pin_hint_min",
+        "est_hint_low",
     ];
     for (k, v) in kv {
         if !KNOWN_QKEYS.contains(&k.as_str()) {
@@ -3058,6 +3068,41 @@ mod tests {
         assert!(bad_cfg.pin_hint);
         assert_eq!(bad_cfg.pin_hint_min, 300);
         assert!(bad_cfg.extra.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_load_queue_config_est_hint_low() {
+        let dir = temp_dir("est-hint-low-qconf");
+
+        // Absent queue.conf gives the default 0.5.
+        let def_cfg = load_queue_config(&dir);
+        assert!((def_cfg.est_hint_low - 0.5).abs() < 1e-9);
+        assert!(def_cfg.extra.is_empty());
+
+        // Valid fractional value.
+        fs::write(dir.join("queue.conf"), "est_hint_low=0.3\n").unwrap();
+        let low_cfg = load_queue_config(&dir);
+        assert!((low_cfg.est_hint_low - 0.3).abs() < 1e-9);
+        assert!(low_cfg.extra.is_empty());
+
+        // Zero turns the low hint off.
+        fs::write(dir.join("queue.conf"), "est_hint_low=0\n").unwrap();
+        let zero_cfg = load_queue_config(&dir);
+        assert!(zero_cfg.est_hint_low.abs() < 1e-9);
+        assert!(zero_cfg.extra.is_empty());
+
+        // Bad values keep the default 0.5.
+        for bad in ["1", "-0.1", "abc"] {
+            fs::write(dir.join("queue.conf"), format!("est_hint_low={bad}\n")).unwrap();
+            let bad_cfg = load_queue_config(&dir);
+            assert!(
+                (bad_cfg.est_hint_low - 0.5).abs() < 1e-9,
+                "bad value '{bad}' must keep default"
+            );
+            assert!(bad_cfg.extra.is_empty());
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

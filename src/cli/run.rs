@@ -1,5 +1,6 @@
 //! CLI parser and entry point for box-run.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
@@ -41,6 +42,9 @@ const VALUE_OPTIONS: &[&str] = &[
 const HINT_RATIO_MIN: f64 = 1.2;
 const HINT_ROUND_S: f64 = 300.0;
 const CEIL_EPS: f64 = 1e-9;
+const HINT_MIN_EST_LOW_S: i64 = 600;
+const HINT_LOW_FACTOR: f64 = 1.5;
+const HINT_LOW_MIN_S: f64 = 300.0;
 
 const RUN_HELP: &str = "\
 usage: box-run [TARGET] [OPTIONS] -- <command ...>
@@ -283,20 +287,90 @@ pub fn parse_run_args(argv: &[String]) -> BoxResult<RunArgs> {
     })
 }
 
-/// Return a hint line when the median ratio for label is above 1.2.
-pub fn estimate_hint(label: &str, est_s: i64, state_dir: &Path) -> Option<String> {
+fn median(values: &mut [f64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+    let mid = values.len() / 2;
+    if values.len().is_multiple_of(2) {
+        Some((values[mid - 1] + values[mid]) / 2.0)
+    } else {
+        Some(values[mid])
+    }
+}
+
+/// Return a hint line when history shows that the estimate for label is too small or too large.
+pub fn estimate_hint(
+    label: &str,
+    est_s: i64,
+    state_dir: &Path,
+    qconf: &QueueConfig,
+) -> Option<String> {
     if label.is_empty() {
         return None;
     }
-    let ratio = History::new(state_dir).ratio(label, 5)?;
-    if ratio <= HINT_RATIO_MIN {
+    let hist = History::new(state_dir);
+    if let Some(ratio) = hist.ratio(label, 5) {
+        if ratio > HINT_RATIO_MIN {
+            let suggested_s =
+                (((est_s as f64) * ratio - CEIL_EPS) / HINT_ROUND_S).ceil() * HINT_ROUND_S;
+            return Some(format!(
+                "box: hint: jobs with label '{label}' ran {ratio:.1}x their estimate; \
+                 consider --est {}",
+                format_duration(suggested_s)
+            ));
+        }
+    }
+    if qconf.est_hint_low <= 0.0 || est_s <= HINT_MIN_EST_LOW_S {
         return None;
     }
-    let suggested_s = (((est_s as f64) * ratio - CEIL_EPS) / HINT_ROUND_S).ceil() * HINT_ROUND_S;
+    let recent = hist.recent_ok(label, 5);
+    if recent.len() < 3 {
+        return None;
+    }
+    let mut ratios: Vec<f64> = recent.iter().map(|(e, r)| r / e).collect();
+    let med_ratio = median(&mut ratios)?;
+    if med_ratio >= qconf.est_hint_low {
+        return None;
+    }
+    let mut reals: Vec<f64> = recent.iter().map(|(_, r)| *r).collect();
+    let med_real_s = median(&mut reals)?;
+    let proposed_s = (((med_real_s * HINT_LOW_FACTOR - CEIL_EPS) / HINT_ROUND_S).ceil()
+        * HINT_ROUND_S)
+        .max(HINT_LOW_MIN_S);
+    if proposed_s >= est_s as f64 {
+        return None;
+    }
     Some(format!(
-        "box: hint: jobs with label '{label}' ran {ratio:.1}x their estimate; \
+        "box: hint: jobs with label '{label}' ran {med_ratio:.2}x their estimate (median {}); \
          consider --est {}",
-        format_duration(suggested_s)
+        format_duration(med_real_s),
+        format_duration(proposed_s)
+    ))
+}
+
+/// Return the end line for a job that ran much below its estimate, or None.
+pub fn estimate_end_note(
+    req_id: &str,
+    est_s: i64,
+    real_s: i64,
+    rc: i32,
+    reason: &str,
+    qconf: &QueueConfig,
+) -> Option<String> {
+    if rc != 0 || reason != "done" || qconf.est_hint_low <= 0.0 || est_s <= HINT_MIN_EST_LOW_S {
+        return None;
+    }
+    let ratio = (real_s as f64) / (est_s as f64);
+    if ratio >= qconf.est_hint_low {
+        return None;
+    }
+    Some(format!(
+        "box: {req_id} ran {} of its {} estimate ({ratio:.2}x); \
+         give a smaller --est for this work",
+        format_duration(real_s as f64),
+        format_duration(est_s as f64)
     ))
 }
 
@@ -366,7 +440,7 @@ fn run_inner(argv: &[String], env: &HashMap<String, String>) -> BoxResult<i32> {
     for warning in &validated.warnings {
         eprintln!("box: {warning}");
     }
-    if let Some(hint) = estimate_hint(&args.label, validated.est_s, &sdir) {
+    if let Some(hint) = estimate_hint(&args.label, validated.est_s, &sdir, &qconf) {
         eprintln!("{hint}");
     }
 
@@ -438,13 +512,46 @@ fn run_inner(argv: &[String], env: &HashMap<String, String>) -> BoxResult<i32> {
     } else if reason == "cancelled" {
         rc = EX_CANCELLED;
     }
-    runner::finish(&store, &sdir, started, rc, &reason, &clock);
+    let req_id = started.request.id.clone();
+    let req_est_s = started.request.est_s;
+    if let Some(real_s) = runner::finish(&store, &sdir, started, rc, &reason, &clock) {
+        if let Some(note) = estimate_end_note(&req_id, req_est_s, real_s, rc, &reason, &qconf) {
+            eprintln!("{note}");
+        }
+    }
     Ok(rc)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering as AtomOrd};
+
+    use serde_json::{Map, Value};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_state_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "boxq-test-run-{tag}-{}-{}",
+            std::process::id(),
+            TEST_SEQ.fetch_add(1, AtomOrd::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn append_hist(hist: &History, label: &str, est_s: i64, real_s: i64, rc: i32) {
+        let mut m = Map::new();
+        m.insert("label".to_string(), Value::String(label.to_string()));
+        m.insert("est_s".to_string(), Value::from(est_s));
+        m.insert("real_s".to_string(), Value::from(real_s));
+        m.insert("rc".to_string(), Value::from(rc));
+        hist.append(&m).unwrap();
+    }
 
     fn vec_s(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
@@ -470,5 +577,101 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, EX_USAGE);
         assert_eq!(err.message, "cannot use --need with --light");
+    }
+
+    #[test]
+    fn test_estimate_hint_low() {
+        let dir = temp_state_dir("hint-low");
+        let hist = History::new(&dir);
+        for real_s in [740, 750, 760, 770, 780] {
+            append_hist(&hist, "build", 3600, real_s, 0);
+        }
+        let qconf = QueueConfig::default();
+        let line = estimate_hint("build", 3600, &dir, &qconf).unwrap();
+        assert!(line.contains("0.21x"), "line={line}");
+        assert!(line.contains("median 12m40s"), "line={line}");
+        assert!(line.contains("consider --est 20m"), "line={line}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_estimate_hint_low_suppressed() {
+        let dir = temp_state_dir("hint-low-off");
+        let hist = History::new(&dir);
+        for real_s in [740, 750, 760, 770, 780] {
+            append_hist(&hist, "fast", 3600, real_s, 0);
+        }
+        // Only two successful jobs.
+        append_hist(&hist, "two", 3600, 300, 0);
+        append_hist(&hist, "two", 3600, 300, 0);
+        // Median ratio 0.6 is above est_hint_low.
+        for _ in 0..3 {
+            append_hist(&hist, "mid", 3600, 2160, 0);
+        }
+        // Proposed estimate rounds up to 900s, which is not below 900s.
+        for _ in 0..3 {
+            append_hist(&hist, "near", 900, 420, 0);
+        }
+
+        let qconf = QueueConfig::default();
+        assert_eq!(estimate_hint("fast", 600, &dir, &qconf), None);
+        assert_eq!(estimate_hint("two", 3600, &dir, &qconf), None);
+        assert_eq!(estimate_hint("mid", 3600, &dir, &qconf), None);
+        assert_eq!(estimate_hint("near", 900, &dir, &qconf), None);
+        assert_eq!(estimate_hint("", 3600, &dir, &qconf), None);
+
+        let off_qconf = QueueConfig {
+            est_hint_low: 0.0,
+            ..QueueConfig::default()
+        };
+        assert_eq!(estimate_hint("fast", 3600, &dir, &off_qconf), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_estimate_hint_high() {
+        let dir = temp_state_dir("hint-high");
+        let hist = History::new(&dir);
+        for real_s in [1400, 1500, 1600] {
+            append_hist(&hist, "slow", 1000, real_s, 0);
+        }
+        let qconf = QueueConfig::default();
+        let line = estimate_hint("slow", 1000, &dir, &qconf).unwrap();
+        assert!(line.contains("1.5x"), "line={line}");
+        assert!(line.contains("consider --est 25m"), "line={line}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_estimate_end_note() {
+        let qconf = QueueConfig::default();
+        assert_eq!(
+            estimate_end_note("q41", 3600, 250, 0, "done", &qconf),
+            Some(
+                "box: q41 ran 4m10s of its 1h estimate (0.07x); \
+                 give a smaller --est for this work"
+                    .to_string()
+            )
+        );
+        assert_eq!(estimate_end_note("q41", 3600, 250, 1, "done", &qconf), None);
+        assert_eq!(
+            estimate_end_note("q41", 3600, 250, 0, "hard limit", &qconf),
+            None
+        );
+        assert_eq!(estimate_end_note("q41", 600, 100, 0, "done", &qconf), None);
+        assert_eq!(
+            estimate_end_note("q41", 3600, 2000, 0, "done", &qconf),
+            None
+        );
+
+        let off_qconf = QueueConfig {
+            est_hint_low: 0.0,
+            ..QueueConfig::default()
+        };
+        assert_eq!(
+            estimate_end_note("q41", 3600, 250, 0, "done", &off_qconf),
+            None
+        );
     }
 }

@@ -247,6 +247,37 @@ impl History {
             Some((recent[mid - 1] + recent[mid]) / 2.0)
         }
     }
+
+    /// Return (est_s, real_s) of the last n successful jobs with this label, oldest first.
+    /// A successful job has rc == 0, a finite est_s > 0, and a finite real_s >= 0.
+    pub fn recent_ok(&self, label: &str, n: usize) -> Vec<(f64, f64)> {
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for entry in self.entries() {
+            if entry.get("label").and_then(Value::as_str) != Some(label) {
+                continue;
+            }
+            let Some(rc_val) = entry.get("rc") else {
+                continue;
+            };
+            if rc_val.is_boolean() || rc_val.as_i64() != Some(0) {
+                continue;
+            }
+            let Some(est_s) = as_finite_number(entry.get("est_s")) else {
+                continue;
+            };
+            let Some(real_s) = as_finite_number(entry.get("real_s")) else {
+                continue;
+            };
+            if est_s > 0.0 && real_s >= 0.0 {
+                out.push((est_s, real_s));
+            }
+        }
+        let start = out.len().saturating_sub(n);
+        out[start..].to_vec()
+    }
 }
 
 #[cfg(test)]
@@ -496,5 +527,62 @@ mod tests {
         assert_eq!(even_summary.pinned, 4);
         assert_eq!(even_summary.median_wait_pinned_s, Some(30.0));
         assert_eq!(even_summary.median_wait_other_s, None);
+    }
+
+    #[test]
+    fn test_recent_ok() {
+        let dir = std::env::temp_dir().join(format!(
+            "boxq-test-recent-ok-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, AtomOrd::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let h = History::new(&dir);
+
+        let add = |label: &str, est_s: Option<Value>, real_s: Option<Value>, rc: Option<Value>| {
+            let mut m = Map::new();
+            m.insert("label".to_string(), Value::String(label.to_string()));
+            if let Some(v) = est_s {
+                m.insert("est_s".to_string(), v);
+            }
+            if let Some(v) = real_s {
+                m.insert("real_s".to_string(), v);
+            }
+            if let Some(v) = rc {
+                m.insert("rc".to_string(), v);
+            }
+            h.append(&m).unwrap();
+        };
+
+        // Other label does not match.
+        add("other", Some(Value::from(100)), Some(Value::from(50)), Some(Value::from(0)));
+        // First valid entry for lbl.
+        add("lbl", Some(Value::from(1000)), Some(Value::from(100)), Some(Value::from(0)));
+        // Bad rc values and absent real_s do not count.
+        add("lbl", Some(Value::from(1000)), Some(Value::from(150)), Some(Value::from(1)));
+        add("lbl", Some(Value::from(1000)), Some(Value::from(160)), Some(Value::Null));
+        add("lbl", Some(Value::from(1000)), Some(Value::from(170)), Some(Value::Bool(false)));
+        add("lbl", Some(Value::from(1000)), None, Some(Value::from(0)));
+        // Three more valid entries for lbl.
+        add("lbl", Some(Value::from(1000)), Some(Value::from(200)), Some(Value::from(0)));
+        add("lbl", Some(Value::from(1000)), Some(Value::from(300)), Some(Value::from(0)));
+        add("lbl", Some(Value::from(2000)), Some(Value::from(400)), Some(Value::from(0)));
+
+        assert_eq!(
+            h.recent_ok("lbl", 3),
+            vec![(1000.0, 200.0), (1000.0, 300.0), (2000.0, 400.0)]
+        );
+        assert_eq!(
+            h.recent_ok("lbl", 10),
+            vec![
+                (1000.0, 100.0),
+                (1000.0, 200.0),
+                (1000.0, 300.0),
+                (2000.0, 400.0),
+            ]
+        );
+        assert!(h.recent_ok("lbl", 0).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

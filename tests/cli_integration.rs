@@ -1661,3 +1661,63 @@ fn test_pin_hint_disabled_in_queue_conf() {
 
     busy.stop();
 }
+
+#[test]
+fn test_estimate_end_note_cli() {
+    let tmp = TestDir::new("est-end-note");
+    let conf = tmp.path.join("conf");
+    let state = tmp.path.join("state");
+    fs::create_dir_all(&conf).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    fs::write(
+        conf.join("worker-01.conf"),
+        "transport=local\nos=linux\nslots=2\nmode=shared\n",
+    )
+    .unwrap();
+
+    let bin = bin_path();
+    let cdir = conf.to_string_lossy().to_string();
+    let sdir = state.to_string_lossy().to_string();
+    let envs = [
+        ("BOX_CONF_DIR", cdir.as_str()),
+        ("BOX_STATE_DIR", sdir.as_str()),
+        ("BOX_AGENT", "agent-a"),
+    ];
+
+    let big_est = run_bin(
+        &bin,
+        &["box-run", "worker-01", "--est", "30m", "--", "true"],
+        &envs,
+        None,
+    );
+    assert_eq!(
+        big_est.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&big_est.stderr)
+    );
+    let big_stderr = String::from_utf8_lossy(&big_est.stderr);
+    assert!(big_stderr.contains("ran "), "stderr:\n{big_stderr}");
+    assert!(
+        big_stderr.contains("give a smaller --est"),
+        "stderr:\n{big_stderr}"
+    );
+
+    let small_est = run_bin(
+        &bin,
+        &["box-run", "worker-01", "--est", "5m", "--", "true"],
+        &envs,
+        None,
+    );
+    assert_eq!(
+        small_est.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&small_est.stderr)
+    );
+    let small_stderr = String::from_utf8_lossy(&small_est.stderr);
+    assert!(
+        !small_stderr.contains("give a smaller --est"),
+        "stderr:\n{small_stderr}"
+    );
+}
