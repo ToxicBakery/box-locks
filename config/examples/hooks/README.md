@@ -65,7 +65,7 @@ Claude Code reads a changed `settings.json` after some seconds. A restart is not
 - Put the full command in one quoted string after `--`. The `cd`, the pipes, and the redirects go inside the quotes.
 - The guard does not select a box. Without the rules of `agent-rules.md`, agents pin most jobs to the local host, and the other boxes stay idle.
 - The guard stops a wait loop (`while`, `sleep`). Start a long `box-run` as a background task, and wait for its end.
-- A box job does not load the interactive shell profile. Use the full path of a tool that is not on the default `PATH`.
+- A box job does not load the interactive shell profile. `box-run` adds only `~/.cargo/bin` to the end of the default `PATH`. Use the full path of each other tool that is not on the `PATH`.
 
 ## Test
 

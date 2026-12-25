@@ -83,6 +83,8 @@ A job that must have the GPU with no other queue job on the box uses `--exclusiv
 On a Linux central host, a box config can define `cgroup_slice`, `slot_cpus`, `slot_cpu_quota`, `light_cpus`, `light_cpu_quota`, and `preserve_cwd=true`.
 `box-run` wraps Linux jobs in `systemd-run --user --scope` and `taskset -c`.
 It also exports `BOX_SLOTS`, `BOX_CPUS`, and `BOX_THREADS`, and keeps the caller folder.
+Only the job shell reads `$NAME` and `${NAME}` in the command: `box-run` turns off the variable replacement of `systemd-run`.
+On each box, `box-run` adds `~/.cargo/bin` to the end of the `PATH` of the job.
 
 On a macOS central host (`os=darwin`), use `transport=local`, `preserve_cwd=true`, `slots`, and `threads` (see `config/examples/macos-host.conf`).
 Linux cgroup and CPU set keys are not supported when `os=darwin`, and `box-config check` reports them as errors.

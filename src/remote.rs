@@ -316,6 +316,13 @@ pub fn job_env(
     env
 }
 
+/// Adds the Rust tools to the end of `PATH`, because a job does not load the shell profile.
+///
+/// The folder is at the end, so it does not change the program that an existing job runs.
+/// `~/.local/bin` is not in the list: it holds the box tools, and a job that waits for a second
+/// job can block its own slot.
+const JOB_PATH_PREFIX: &str = "export PATH=\"$PATH:$HOME/.cargo/bin\"; ";
+
 fn cgroup_shell_prefix(
     slice_name: &str,
     cpus: Option<&str>,
@@ -327,6 +334,11 @@ fn cgroup_shell_prefix(
             "_box_cg=(--user --scope --quiet --slice={})",
             shlex_quote(slice_name)
         ),
+        // Recent systemd versions replace each `${NAME}` of the arguments before the job shell
+        // reads them. Older versions do not know this option, and they do not replace the text.
+        "if systemd-run --help 2>/dev/null | grep -q -e --expand-environment; then \
+         _box_cg+=(--expand-environment=no); fi"
+            .to_string(),
     ];
     if let Some(quota) = cpu_quota.filter(|q| !q.is_empty()) {
         parts.push(format!(
@@ -369,7 +381,7 @@ pub fn remote_command(
         Some(dir) if !dir.is_empty() => format!("cd -- {} || exit 64; ", shlex_quote(dir)),
         _ => String::new(),
     };
-    let cmd2 = format!("{}{cwd_prefix}{cmd}", env_prefix(env)?);
+    let cmd2 = format!("{JOB_PATH_PREFIX}{}{cwd_prefix}{cmd}", env_prefix(env)?);
 
     let use_linux_limits = box_cfg.os != "darwin";
 
@@ -590,5 +602,82 @@ mod tests {
         let remote_cmd = ssh_argv.last().unwrap();
         assert!(!remote_cmd.contains("systemd-run"));
         assert!(!remote_cmd.contains("taskset"));
+    }
+
+    /// Run a job through a stub `systemd-run` and return its output. The stub replaces each
+    /// `${...}` with empty text, as systemd does, unless it gets `--expand-environment=no`.
+    #[cfg(target_os = "linux")]
+    fn run_with_stub(name: &str, help_text: &str, cmd: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("boxq-stub-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stub = dir.join("systemd-run");
+        let text = format!(
+            r#"#!/usr/bin/env bash
+if [ "$1" = --help ]; then echo '{help_text}'; exit 0; fi
+expand=yes
+while [ "$1" != -- ]; do
+    if [ "$1" = --expand-environment=no ]; then expand=no; fi
+    shift
+done
+shift
+args=("$@")
+if [ "$expand" = yes ] && [ -n '{help_text}' ]; then
+    last=$((${{#args[@]}} - 1))
+    args[last]=$(printf '%s' "${{args[last]}}" | sed 's/[$][{{][^}}]*[}}]//g')
+fi
+exec "${{args[@]}}"
+"#
+        );
+        std::fs::write(&stub, text).unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut box_cfg = BoxConfig::default_for("b1");
+        box_cfg.transport = "local".to_string();
+        box_cfg.cgroup_slice = "box-local.slice".to_string();
+        let argv = remote_command(&box_cfg, cmd, &[], 20.0, 1.0, 1.0, None, None, None).unwrap();
+        let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
+        let mut child = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .env("PATH", path)
+            .env("HOME", "/home/alice")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // The wrapper stops the job at the end of its input, so keep the input open.
+        let stdin = child.stdin.take();
+        let out = child.wait_with_output().unwrap();
+        drop(stdin);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            out.status.success(),
+            "{}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_job_shell_gets_braced_variables() {
+        let cmd = r#"x=1; n=abcdef; echo "[${x}] [${#n}] [${y:-none}] [$x]""#;
+        let expected = "[1] [6] [none] [1]\n";
+        assert_eq!(
+            run_with_stub("new", "--expand-environment=BOOL", cmd),
+            expected
+        );
+        // An older systemd-run does not know the option, so the job must not use it.
+        assert_eq!(run_with_stub("old", "", cmd), expected);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_job_path_ends_with_cargo_bin() {
+        let out = run_with_stub("path", "--expand-environment=BOOL", r#"echo "$PATH""#);
+        assert!(out.trim_end().ends_with(":/home/alice/.cargo/bin"), "{out}");
     }
 }
